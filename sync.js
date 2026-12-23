@@ -8,7 +8,32 @@ const openLoan = l => l.estado === "Activo" || l.estado === "Pendiente";
 const cleanName = name => name.trim().replace(/\s+/g, " ").toUpperCase();
 const findName = (names, name) => names.find(n => cleanName(n) === cleanName(name));
 const pending = new Set();
+// El historial anterior a las transacciones puede contener salidas sin cerrar.
+// Mantener las filas originales para Excel y usar la última operación por equipo.
+const latestLoans = new Map();
 const activeLoans = new Map();
+function indexLoans() {
+  latestLoans.clear();
+  activeLoans.clear();
+  for (let i=state.logs.length-1; i>=0; i--) {
+    const row = state.logs[i];
+    const n = Number(row.biometrico);
+    if (!["Activo","Pendiente","Entregado"].includes(row.estado)) continue;
+    if (!latestLoans.has(n)) latestLoans.set(n,row);
+    if (isCurrentLoan(row)) activeLoans.set(row.id,row);
+  }
+}
+function isCurrentLoan(row) {
+  if (!openLoan(row)) return false;
+  // Conservar conflictos reales entre reservas modernas hasta su devolución explícita.
+  if (row.createdAt?.toMillis) return true;
+  const latest = latestLoans.get(Number(row.biometrico));
+  return !latest || latest.id === row.id || compareLogs(row,latest) > 0;
+}
+async function serverOpenLoans() {
+  const snap = await loans.where("estado","in",["Activo","Pendiente"]).get({source:"server"});
+  return snap.docs.map(doc => ({...doc.data(),id:doc.id})).filter(isCurrentLoan);
+}
 const sources = {users: usersRef, biometrics: inventoryRef, logs: loans, email: statsRef,
   inkLogs: db.collection("inkLogs"), internetLogs: db.collection("internetLogs")};
 let generation = 0, connected = false, stops = [], retry, frame, failures = 0;
@@ -24,7 +49,9 @@ function itemsOf(doc) {
 function logTime(row) {
   if (row.createdAt?.toMillis) return row.createdAt.toMillis();
   const n = Number(row.id.match(/^\w+-(?:NaN-)?(\d+)/)?.[1]);
-  return n && n <= Date.now() + 86400000 ? n : 0;
+  if (n && n <= Date.now() + 86400000) return n;
+  const date = Date.parse(row.fecha_salida || row.fecha || "");
+  return Number.isFinite(date) && date <= Date.now()+86400000 ? date : 0;
 }
 function compareLogs(a,b) {
   return logTime(a) - logTime(b) || a.id.localeCompare(b.id);
@@ -42,10 +69,7 @@ function applyRows(key, snap, initial) {
   const changes = initial ? [] : snap.docChanges();
   if (initial || changes.length > 30) {
     state[key] = snap.docs.map(read).sort(compareLogs);
-    if (key === "logs") {
-      activeLoans.clear();
-      for (const row of state.logs) if (openLoan(row)) activeLoans.set(row.id,row);
-    }
+    if (key === "logs") indexLoans();
     return;
   }
   for (const change of changes) {
@@ -63,11 +87,24 @@ function applyRows(key, snap, initial) {
       }
       rows.splice(lo,0,row);
     }
-    if (key === "logs") {
-      if (openLoan(row) && change.type !== "removed") activeLoans.set(row.id,row);
-      else activeLoans.delete(row.id);
-      notifyChange(change,row);
+    if (key === "logs") notifyChange(change,row);
+  }
+  if (key !== "logs" || !changes.length) return;
+  for (const change of changes) {
+    const row = read(change.doc);
+    const n = Number(row.biometrico);
+    const previous = latestLoans.get(n);
+    // Sólo una eliminación requiere buscar la asignación anterior.
+    if (change.type === "removed" || !["Activo","Pendiente","Entregado"].includes(row.estado)) {
+      indexLoans();
+      return;
     }
+    activeLoans.delete(row.id);
+    if (!previous || compareLogs(previous,row) <= 0) {
+      if (previous && !previous.createdAt?.toMillis) activeLoans.delete(previous.id);
+      latestLoans.set(n,row);
+    }
+    if (isCurrentLoan(row)) activeLoans.set(row.id,row);
   }
 }
 function recalculateBiometricStates() {
@@ -231,15 +268,15 @@ async function sendAction(action,p) {
       const users = itemsOf(await tx.get(usersRef));
       const name = findName(users,p.usuario);
       if (!name && !admin) throw Error("El usuario ya no está registrado.");
-      const open = await loans.where("estado","in",["Activo","Pendiente"]).get({source:"server"});
-      if (!admin && open.docs.some(d => cleanName(d.data().usuario) === cleanName(actor.name)))
+      const open = await serverOpenLoans();
+      if (!admin && open.some(d => cleanName(d.usuario) === cleanName(actor.name)))
         throw Error("Ya tienes un equipo pendiente o activo.");
-      if (open.docs.some(d => Number(d.data().biometrico) === num))
+      if (open.some(d => Number(d.biometrico) === num))
         throw Error("El equipo ya está reservado. Selecciona otro.");
       if (!admin) {
         const lastId = inventory.data().lastReservation;
         const last = lastId && (await loans.doc(lastId).get({source:"server"})).data();
-        const busy = new Set(open.docs.map(d => Number(d.data().biometrico)));
+        const busy = new Set(open.map(d => Number(d.biometrico)));
         const next = nextInRotation(Number(last?.biometrico) || lastAssignedNumber(),
           itemsOf(inventory).filter(b => !busy.has(Number(b.biometrico))));
         if (num !== next) throw Error("Cambió el turno. Revisa el equipo sugerido.");
@@ -253,7 +290,7 @@ async function sendAction(action,p) {
       return;
     }
     const row = (await tx.get(ref)).data();
-    if (!row || Number(row.biometrico) !== num || !openLoan(row))
+    if (!row || Number(row.biometrico) !== num || !isCurrentLoan({...row,id:ref.id}))
       throw Error("Este préstamo ya cambió. Revisa el historial.");
     if (!admin && cleanName(row.usuario) !== cleanName(actor.name)) throw Error("Este préstamo pertenece a otro usuario.");
     if (action === "return") tx.update(ref,{estado:"Entregado",fecha_entrada:date,hora_entrada:time,devuelto_por:p.usuario_retorno || "Admin"});
@@ -268,6 +305,23 @@ async function sendAction(action,p) {
     else if (row.estado === "Pendiente" && action === "confirm") tx.update(ref,{estado:"Activo",hora_salida_real:time});
     else throw Error("El préstamo ya no está pendiente.");
   }));
+  if (outcome.success && action === "return") {
+    // Verificar el documento exacto y recuperar la escucha si no refleja el cambio.
+    try {
+      const saved = await ref.get({source:"server"});
+      if (saved.data()?.estado !== "Entregado") throw Error("Devolución sin confirmar");
+      // Dar tiempo al listener antes de forzar la recarga de las colecciones.
+      const version = generation;
+      setTimeout(() => {
+        if (generation === version && activeLoans.has(ref.id)) startSync();
+      },1500);
+    } catch (err) {
+      console.warn("Comprobación de devolución",err);
+      startSync();
+      showToast("No se pudo verificar la devolución. Revisa el historial antes de repetir.",5000);
+      return {success:false};
+    }
+  }
   if (outcome.success && action === "request" && !admin)
     sendAdminEmail("Nuevo préstamo: Biométrico " + num, p.usuario + " solicita el equipo " + num + " para " + (p.hora_salida || "ahora"));
   return outcome;

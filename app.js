@@ -1305,7 +1305,7 @@ function renderAdminDashboard() {
       const fragment = document.createDocumentFragment();
       sortedLogs.forEach(log => {
         const tr = document.createElement("tr");
-        const isReturned = log.estado === "Entregado";
+        const isReturned = !isCurrentLoan(log);
         
         tr.innerHTML = `
           <td><strong>Bio ${log.biometrico}</strong></td>
@@ -1317,7 +1317,7 @@ function renderAdminDashboard() {
           <td>${escapeHtml(log.hora_entrada || '—')}</td>
           <td>
             <span class="state-pill ${log.estado === 'Entregado' ? 'available' : (log.estado === 'Pendiente' ? 'pending' : 'occupied')}">
-              ${escapeHtml(log.estado)}
+              ${openLoan(log) && isReturned ? "Histórico sin cierre" : escapeHtml(log.estado)}
             </span>
           </td>
           <td>
@@ -1949,7 +1949,7 @@ async function batchWriteToFirestore(collectionName, items) {
       const missing = docs.map((doc,j) => doc.exists ? -1 : j).filter(j => j >= 0);
       if (collectionName === "logs" && missing.length) {
         await tx.get(inventoryRef);
-        const busy = new Set((await loans.where("estado","in",["Activo","Pendiente"]).get({source:"server"})).docs.map(d => Number(d.data().biometrico)));
+        const busy = new Set((await serverOpenLoans()).map(d => Number(d.biometrico)));
         for (const j of missing) {
           if (!openLoan(chunk[j])) continue;
           const num = Number(chunk[j].biometrico);
@@ -2309,7 +2309,7 @@ async function exportToExcel() {
 
           // Escribir en F8 (Fecha de préstamo)
           if (isOccupied) {
-            const activeLog = state.logs.find(l => l.biometrico == i && l.estado === "Activo");
+            const activeLog = activeLoans.get(bio.logId);
             if (activeLog) {
               const fullDateStr = activeLog.fecha_salida + " " + activeLog.hora_salida_real;
               sheet.cell("F8").value(new Date(fullDateStr.replace(/-/g, "/")));
@@ -3085,8 +3085,8 @@ async function saveUserChange(previous, next) {
     const index = users.indexOf(previous);
     if (previous && index < 0) throw Error("La lista cambió. Revisa el usuario.");
     if (next && findName(users,next)) throw Error("El usuario ya existe.");
-    if (previous && (await loans.where("estado","in",["Activo","Pendiente"]).get({source:"server"})).docs
-        .some(d => cleanName(d.data().usuario) === cleanName(previous)))
+    if (previous && (await serverOpenLoans())
+        .some(d => cleanName(d.usuario) === cleanName(previous)))
       throw Error("Antes de cambiar el nombre, cierra el préstamo de este usuario.");
     if (!previous) users.push(next);
     else if (next) users[index] = next;

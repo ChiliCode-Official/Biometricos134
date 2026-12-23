@@ -8,8 +8,8 @@ const root = path.resolve(__dirname, "..");
 const host = "http://127.0.0.1:18134";
 const project = "demo-n134";
 const endpoint = host + "/v1/projects/" + project + "/databases/(default)/documents";
-async function seed(id,fields) {
-  const r = await fetch(endpoint+"/app_data/"+id,{method:"PATCH",
+async function seed(id,fields,collection="app_data") {
+  const r = await fetch(endpoint+"/"+collection+"/"+id,{method:"PATCH",
     headers:{Authorization:"Bearer owner","Content-Type":"application/json"},body:JSON.stringify({fields})});
   if (!r.ok) throw Error(await r.text());
 }
@@ -108,6 +108,26 @@ async function run() {
     await b.waitForFunction(()=>connected);
     assert.equal(await b.evaluate(()=>state.logs.length),4);
     assert.equal(await b.evaluate(async()=>{try{await loans.doc(state.logs.find(l=>l.biometrico===5).id).delete();return false}catch(e){return e.code==="permission-denied"}}),true);
+    // Los registros de Excel sin entrada no deben reaparecer al devolver un préstamo posterior.
+    for (let n=1; n<=8; n++) {
+      const fields = {biometrico:{integerValue:String(n)},usuario:{stringValue:"ANTIGUO"},estado:{stringValue:"Activo"}};
+      await seed("LOG-1600000000000-"+n+"-1",fields,"logs");
+      if (n>=4) await seed("LOG-170000000000"+n,{...fields,estado:{stringValue:n===8?"Activo":"Entregado"}},"logs");
+    }
+    await b.waitForFunction(()=>state.logs.length===17 && state.biometrics[7].status==="Ocupado");
+    const occupied = () => b.evaluate(()=>state.biometrics.filter(b=>b.status!=="Disponible").map(b=>b.biometrico));
+    assert.deepEqual(await occupied(),[3,8]);
+    b.once("dialog",dialog=>dialog.accept());
+    await b.evaluate(()=>triggerReturn(state.biometrics[7].logId,8));
+    await b.waitForFunction(()=>state.biometrics[7].status==="Disponible");
+    await a.waitForFunction(()=>state.logs.length===17 && state.biometrics[7].status==="Disponible");
+    await b.reload();
+    await b.waitForFunction(()=>connected && state.logs.length===17 && state.biometrics[7].status==="Disponible");
+    assert.deepEqual(await occupied(),[3]);
+    assert.equal(await b.locator("#stat-available").innerText(),"7");
+    assert.equal(await b.locator("#admin-biometrics-grid .card-available").count(),7);
+    assert.equal(await b.evaluate(()=>state.logs.find(l=>l.id==="LOG-1700000000008").estado),"Entregado");
+    assert((await request(b,8,"LUIS")).success);
     assert.deepEqual(errors,[]);
     console.log("OK: concurrencia, usuarios, préstamos, cancelación, tinta, BAM, correo, Excel, reconexión y reglas");
   } finally { await browser.close(); }
