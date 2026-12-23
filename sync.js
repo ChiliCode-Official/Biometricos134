@@ -12,31 +12,50 @@ const pending = new Set();
 // Mantener las filas originales para Excel y usar la última operación por equipo.
 const latestLoans = new Map();
 const activeLoans = new Map();
+let inventoryVersion = "";
+function inInventory(row, items = state.biometrics) {
+  const n = Number(row.biometrico);
+  return Number.isInteger(n) && n >= 1 && n <= 8 && items.some(b => Number(b.biometrico) === n);
+}
+function versionOf(data) {
+  return JSON.stringify([data.lastReservation || "", data.lastImport || null]);
+}
 function indexLoans() {
   latestLoans.clear();
   activeLoans.clear();
   for (let i=state.logs.length-1; i>=0; i--) {
     const row = state.logs[i];
     const n = Number(row.biometrico);
-    if (!["Activo","Pendiente","Entregado"].includes(row.estado)) continue;
+    if (!["Activo","Pendiente","Entregado"].includes(row.estado) || !inInventory(row)) continue;
     if (!latestLoans.has(n)) latestLoans.set(n,row);
     if (isCurrentLoan(row)) activeLoans.set(row.id,row);
   }
 }
 function isCurrentLoan(row) {
-  if (!openLoan(row)) return false;
+  if (!openLoan(row) || !inInventory(row)) return false;
   // Conservar conflictos reales entre reservas modernas hasta su devolución explícita.
   if (row.createdAt?.toMillis) return true;
   const latest = latestLoans.get(Number(row.biometrico));
   return !latest || latest.id === row.id || compareLogs(row,latest) > 0;
 }
-async function serverOpenLoans() {
-  const snap = await loans.where("estado","in",["Activo","Pendiente"]).get({source:"server"});
-  return snap.docs.map(doc => ({...doc.data(),id:doc.id})).filter(isCurrentLoan);
+// Las altas e importaciones cambian el inventario en la misma transacción.
+// Si el listener aún no recibió la nueva versión, no autorizar con datos viejos.
+async function serverOpenLoans(tx, inventory) {
+  const items = itemsOf(inventory);
+  const meta = inventory.data();
+  const version = versionOf(meta);
+  const stale = () => Error("Cambió la disponibilidad. Revisa el equipo y vuelve a intentar.");
+  if (version !== inventoryVersion || !connected) throw stale();
+  if (meta.lastReservation && !state.logs.some(l => l.id === meta.lastReservation)) throw stale();
+  const candidates = [...activeLoans.values()].filter(row => inInventory(row,items));
+  const docs = await Promise.all(candidates.map(row => tx.get(loans.doc(row.id))));
+  if (version !== inventoryVersion || !connected) throw stale();
+  return docs.filter(d => d.exists).map(d => ({...d.data(),id:d.id})).filter(isCurrentLoan);
 }
 const sources = {users: usersRef, biometrics: inventoryRef, logs: loans, email: statsRef,
   inkLogs: db.collection("inkLogs"), internetLogs: db.collection("internetLogs")};
 let generation = 0, connected = false, stops = [], retry, frame, failures = 0;
+let syncAdminHistory = () => {};
 
 function requireServer() {
   if (!navigator.onLine || !connected) throw Error("Espera a que Firebase confirme la conexión.");
@@ -93,6 +112,7 @@ function applyRows(key, snap, initial) {
   for (const change of changes) {
     const row = read(change.doc);
     const n = Number(row.biometrico);
+    if (!inInventory(row)) continue;
     const previous = latestLoans.get(n);
     // Sólo una eliminación requiere buscar la asignación anterior.
     if (change.type === "removed" || !["Activo","Pendiente","Entregado"].includes(row.estado)) {
@@ -120,12 +140,68 @@ function recalculateBiometricStates() {
       holder:row.usuario,time:row.hora_salida_solicitada || "Al momento",logId:row.id});
   }
 }
+// Índice local sin nombres ni estados. Siempre verificar las filas en el servidor.
+// Los documentos anteriores a createdAt no se pueden consultar por fecha.
+const loanIndexKey = "n134-loan-ids-v1:" + CONFIG.FIREBASE.projectId;
+let hiddenHistory = 0;
+let historyComplete = false;
+let expandHistory = null;
+function readLoanIndex() {
+  try {
+    const data = JSON.parse(localStorage.getItem(loanIndexKey));
+    if (data && Array.isArray(data.ids) && data.ids.length >= 50 && data.ids.length <= 150 &&
+        data.ids.every(id => typeof id === "string" && id && !id.includes("/")) &&
+        new Set(data.ids).size === data.ids.length && Number.isSafeInteger(data.hidden) &&
+        data.hidden > 0 && Number.isSafeInteger(data.after) && data.after >= 0) return data;
+  } catch { /* En navegación privada se puede usar la consulta completa. */ }
+  return null;
+}
+function historyScope(meta) {
+  return JSON.stringify([meta.lastImport || null,meta.items.map(b=>Number(b.biometrico)).sort()]);
+}
+function rememberLoans(meta, previousAfter) {
+  // Conservar también las filas anteriores a pendientes que aún se pueden cancelar.
+  const ids = new Set([...activeLoans.keys()]);
+  const stable = new Set();
+  let recent = 0, after = previousAfter;
+  for (let i=state.logs.length-1;i>=0;i--) {
+    const row = state.logs[i];
+    const n = Number(row.biometrico);
+    if (row.createdAt?.toMillis) after = Math.max(after, Math.floor(row.createdAt.toMillis()));
+    if (row.estado === "Pendiente" || row.id === meta.lastReservation) ids.add(row.id);
+    if (row.estado === "Pendiente") continue;
+    if (recent++ < 50) ids.add(row.id);
+    if (inInventory(row) && !stable.has(n) && ["Activo","Entregado"].includes(row.estado)) {
+      stable.add(n);
+      ids.add(row.id);
+    }
+  }
+  const hidden = hiddenHistory + state.logs.length - ids.size;
+  try {
+    if (hidden <= 0 || ids.size > 150) localStorage.removeItem(loanIndexKey);
+    else localStorage.setItem(loanIndexKey,JSON.stringify({ids:[...ids],hidden,after,scope:historyScope(meta)}));
+  } catch { /* El índice es opcional. */ }
+}
+async function ensureHistory() {
+  if (historyComplete && connected) return true;
+  if (historyComplete || !expandHistory) {
+    showToast("Espera a que se sincronice Firebase.");
+    return false;
+  }
+  const ok = await expandHistory();
+  if (!ok) showToast("Historial sin confirmar. Revisa la conexión.");
+  return ok;
+}
+
 function stopSync() {
   generation++;
+  expandHistory = null;
+  historyComplete = false;
   connected = false;
   clearTimeout(retry);
   cancelAnimationFrame(frame);
   frame = null;
+  syncAdminHistory = () => {};
   for (const stop of stops.splice(0)) stop();
 }
 function syncFailure(err) {
@@ -135,14 +211,54 @@ function syncFailure(err) {
     err.code ? "Sin conexión con Firebase. Reintentando…" : err.message);
   if (navigator.onLine) retry = setTimeout(startSync, Math.min(30000, 1500 * 2 ** failures++));
 }
-function startSync() {
+function startSync(forceFull = false) {
   stopSync();
   if (!navigator.onLine) return updateConnectionBar("offline","Sin conexión. Operaciones pausadas.");
   updateConnectionBar("loading","Sincronizando con Firebase…");
   const current = generation, ready = new Set(), loaded = new Set(), dirty = new Set();
-  for (const [key,ref] of Object.entries(sources)) {
-    stops.push(ref.onSnapshot({includeMetadataChanges:true}, snap => {
-      if (generation !== current) return;
+  const watching = new Map();
+  stops.push(() => { for (const stop of watching.values()) stop(); });
+  let compact = forceFull === true ? null : readLoanIndex();
+  if (window.historyLimit > 50 || document.getElementById("history-search")?.value ||
+      document.getElementById("analytics-view")?.classList.contains("active")) compact = null;
+  const slices = new Map();
+  let meta, resolveHistory, loadingHistory, refreshTimer;
+  const supplyWaiters = new Set();
+  function finishSupplies(ok) {
+    for (const resolve of supplyWaiters) resolve(ok);
+    supplyWaiters.clear();
+  }
+  stops.push(() => {
+    clearTimeout(refreshTimer);
+    finishSupplies(false);
+  });
+  stops.push(() => resolveHistory?.(false));
+  function fullHistory() {
+    if (!compact) return;
+    clearTimeout(refreshTimer);
+    connected = false;
+    compact = null;
+    for (const [key,stop] of watching) {
+      if (!key.startsWith("part:")) continue;
+      stop();
+      watching.delete(key);
+      ready.delete(key);
+      loaded.delete(key);
+    }
+    slices.clear();
+    watch("logs");
+  }
+  expandHistory = () => {
+    if (loadingHistory) return loadingHistory;
+    if (!connected) return false;
+    loadingHistory = new Promise(resolve => { resolveHistory = resolve; });
+    updateConnectionBar("loading","Consultando historial completo…");
+    fullHistory();
+    return loadingHistory;
+  };
+  function watch(key,query = sources[key]) {
+    const stop = query.onSnapshot({includeMetadataChanges:true}, snap => {
+      if (generation !== current || watching.get(key) !== stop) return;
       if (snap.metadata.fromCache || snap.metadata.hasPendingWrites) {
         ready.delete(key);
         connected = false;
@@ -156,17 +272,59 @@ function startSync() {
         if (key === "users") {
           state.users = itemsOf(snap).filter(n => typeof n === "string" && n.trim());
         } else if (key === "biometrics") {
-          state.biometrics = itemsOf(snap);
+          const items = itemsOf(snap);
+          meta = snap.data();
+          const changed = items.length !== state.biometrics.length || items.some(b => !inInventory(b));
+          state.biometrics = items;
+          inventoryVersion = versionOf(snap.data());
+          if (changed || initial) indexLoans();
         } else if (key === "email") {
           state.emailStats = emailPeriod(snap.data());
           initEmailJSProgress();
-        } else applyRows(key,snap,initial);
+        } else if (key.startsWith("part:")) {
+          // El último milisegundo pertenece sólo a la consulta por fecha.
+          // Evita dos avisos o aplicar una versión vieja cuando se cruzan respuestas.
+          const belongs = doc => key === "part:new" ||
+            !(doc.data().createdAt?.toMillis?.() >= compact.after);
+          slices.set(key,snap.docs.filter(belongs));
+          if (!initial) for (const change of snap.docChanges()) {
+            if (belongs(change.doc)) notifyChange(change,{...change.doc.data(),id:change.doc.id});
+          }
+        } else {
+          if (key === "logs") hiddenHistory = 0;
+          applyRows(key,snap,initial);
+        }
         loaded.add(key);
         ready.add(key);
-        dirty.add(key);
-        if (ready.size !== Object.keys(sources).length) return;
-        if (!connected) updateConnectionBar("online","Sincronizado con Firebase");
+        dirty.add(key.startsWith("part:") ? "logs" : key);
+        if (ready.size !== watching.size) return;
+        if (compact && (dirty.has("logs") || dirty.has("biometrics"))) {
+          const rows = new Map();
+          for (const docs of slices.values()) for (const doc of docs)
+            rows.set(doc.id,{...doc.data(),id:doc.id});
+          if (historyScope(meta) !== compact.scope) {
+            fullHistory();
+            return;
+          }
+          // Inventario y solicitud pueden llegar en dos callbacks de la misma escritura.
+          if (meta.lastReservation && !rows.has(meta.lastReservation)) {
+            connected = false;
+            if (!refreshTimer) refreshTimer = setTimeout(fullHistory,1500);
+            return;
+          }
+          clearTimeout(refreshTimer);
+          refreshTimer = null;
+          hiddenHistory = compact.hidden;
+          state.logs = [...rows.values()].sort(compareLogs);
+          indexLoans();
+        }
+        historyComplete = !compact;
+        if (historyComplete) resolveHistory?.(true);
+        if (dirty.has("logs") || dirty.has("biometrics")) rememberLoans(meta,compact?.after || 0);
+        if (!connected || resolveHistory) updateConnectionBar("online","Sincronizado con Firebase");
+        resolveHistory = null;
         connected = true;
+        if (ready.has("inkLogs") && ready.has("internetLogs")) finishSupplies(true);
         failures = 0;
         if (frame == null) frame = requestAnimationFrame(() => {
           frame = null;
@@ -187,10 +345,51 @@ function startSync() {
           dirty.clear();
         });
       } catch (err) { syncFailure(err); }
-    }, err => { if (generation === current) syncFailure(err); }));
+    }, err => { if (generation === current && watching.get(key) === stop) syncFailure(err); });
+    watching.set(key,stop);
   }
+  for (const key of ["users","biometrics","email"]) watch(key);
+  if (!compact) watch("logs");
+  else {
+    const id = firebase.firestore.FieldPath.documentId();
+    for (let i=0; i<compact.ids.length; i+=10)
+      watch("part:"+i,loans.where(id,"in",compact.ids.slice(i,i+10)));
+    // Incluir el último milisegundo y deduplicar por ID evita perder empates.
+    watch("part:new",loans.where("createdAt",">=",firebase.firestore.Timestamp.fromMillis(compact.after)));
+  }
+  // Al cambiar de sesión conservar las escuchas comunes, en especial el historial.
+  syncAdminHistory = (all = false) => {
+    const admin = state.currentUser?.role === "admin";
+    if (!admin) finishSupplies(false);
+    for (const key of ["inkLogs","internetLogs"]) {
+      if (admin) {
+        const tab = key === "inkLogs" ? "admin-tab-ink" : "admin-tab-internet";
+        if (watching.has(key) || (!all && !document.getElementById(tab)?.classList.contains("active"))) continue;
+        connected = false;
+        updateConnectionBar("loading","Sincronizando historial administrativo…");
+        watch(key);
+      } else if (watching.has(key)) {
+        watching.get(key)();
+        watching.delete(key);
+        loaded.delete(key);
+        ready.delete(key);
+        dirty.delete(key);
+        state[key] = [];
+      }
+    }
+    if (!admin && !connected && ready.size === watching.size && !refreshTimer) {
+      startSync();
+      return false;
+    }
+    if (all && admin) {
+      if (ready.has("inkLogs") && ready.has("internetLogs")) return true;
+      return new Promise(resolve => supplyWaiters.add(resolve));
+    }
+    return false;
+  };
+  syncAdminHistory();
 }
-window.manualSync = startSync;
+window.manualSync = () => startSync(true);
 window.addEventListener("offline",startSync);
 window.addEventListener("online",startSync);
 window.addEventListener("pageshow", e => { if (e.persisted) startSync(); });
@@ -264,18 +463,18 @@ async function sendAction(action,p) {
       // El SDK web no admite consultas en tx.get. Cada alta y cada importación
       // de préstamos modifica este mismo documento, forzando relectura ante conflicto.
       const inventory = await tx.get(inventoryRef);
-      if (!itemsOf(inventory).some(b => b.biometrico == num)) throw Error("Equipo no encontrado.");
+      if (!inInventory(p,itemsOf(inventory))) throw Error("Equipo no encontrado.");
       const users = itemsOf(await tx.get(usersRef));
       const name = findName(users,p.usuario);
       if (!name && !admin) throw Error("El usuario ya no está registrado.");
-      const open = await serverOpenLoans();
+      const open = await serverOpenLoans(tx,inventory);
       if (!admin && open.some(d => cleanName(d.usuario) === cleanName(actor.name)))
         throw Error("Ya tienes un equipo pendiente o activo.");
       if (open.some(d => Number(d.biometrico) === num))
         throw Error("El equipo ya está reservado. Selecciona otro.");
       if (!admin) {
         const lastId = inventory.data().lastReservation;
-        const last = lastId && (await loans.doc(lastId).get({source:"server"})).data();
+        const last = lastId && state.logs.find(row => row.id === lastId && inInventory(row));
         const busy = new Set(open.map(d => Number(d.biometrico)));
         const next = nextInRotation(Number(last?.biometrico) || lastAssignedNumber(),
           itemsOf(inventory).filter(b => !busy.has(Number(b.biometrico))));
@@ -297,7 +496,7 @@ async function sendAction(action,p) {
     else if (row.estado === "Pendiente" && action === "cancel") {
       const inventory = await tx.get(inventoryRef);
       if (inventory.data().lastReservation === ref.id) {
-        const previous = [...state.logs].reverse().find(l => l.id !== ref.id && !["Cancelado","Cancelada"].includes(l.estado));
+        const previous = [...state.logs].reverse().find(l => l.id !== ref.id && inInventory(l) && !["Cancelado","Cancelada"].includes(l.estado));
         tx.update(inventoryRef,{lastReservation:previous?.id || ""});
       }
       tx.delete(ref);

@@ -295,6 +295,7 @@ function setupEventListeners() {
       e.target.classList.add("active");
       const targetId = e.target.getAttribute("data-target");
       document.getElementById(targetId).classList.add("active");
+      syncAdminHistory();
     });
   });
 
@@ -354,7 +355,7 @@ function setupEventListeners() {
 function lastAssignedNumber() {
   for (let i=state.logs.length-1; i>=0; i--) {
     const row = state.logs[i];
-    if (["Cancelado","Cancelada"].includes(row.estado)) continue;
+    if (!inInventory(row) || ["Cancelado","Cancelada"].includes(row.estado)) continue;
     const n = Number(row.biometrico);
     if (n >= 1 && n <= 8) return n;
   }
@@ -609,6 +610,7 @@ async function loginAsAdmin() {
   const hash = await sha256(pin);
   if (hash && hash === CONFIG.ADMIN_PIN_HASH) {
     state.currentUser = { name: "Administrador", role: "admin" };
+    syncAdminHistory();
     localStorage.setItem("n134_session", JSON.stringify(state.currentUser));
     document.body.classList.add("admin-mode");
 
@@ -641,6 +643,7 @@ async function loginAsAdmin() {
 function logout() {
   closeModal();
   state.currentUser = null;
+  syncAdminHistory();
   localStorage.removeItem("n134_session");
   document.body.classList.remove("admin-mode");
 
@@ -1277,7 +1280,7 @@ function togglePasanteCardDetails(event, bioId) {
 // Cargar datos en el Panel del Administrador (Métricas, Historial con DocumentFragment)
 function renderAdminDashboard() {
   // Actualizar métricas
-  const totalUses = state.logs.length;
+  const totalUses = hiddenHistory + state.logs.length;
   const occupiedCount = state.biometrics.filter(b => b.status === "Ocupado" || b.status === "Pendiente").length;
   const availableCount = state.biometrics.length - occupiedCount;
 
@@ -1620,9 +1623,14 @@ async function submitInternetLog(e) {
 }
 
 // Filtrar historial
+let historySearchTimer;
 function filterHistoryTable(e) {
   window.historyLimit = 50;
-  renderAdminDashboard();
+  clearTimeout(historySearchTimer);
+  if (!e.target.value.trim() || historyComplete) return renderAdminDashboard();
+  historySearchTimer = setTimeout(async () => {
+    if (await ensureHistory()) renderAdminDashboard();
+  },250);
 
 }
 
@@ -1948,8 +1956,8 @@ async function batchWriteToFirestore(collectionName, items) {
       const docs = await Promise.all(refs.map(ref => tx.get(ref)));
       const missing = docs.map((doc,j) => doc.exists ? -1 : j).filter(j => j >= 0);
       if (collectionName === "logs" && missing.length) {
-        await tx.get(inventoryRef);
-        const busy = new Set((await serverOpenLoans()).map(d => Number(d.biometrico)));
+        const inventory = await tx.get(inventoryRef);
+        const busy = new Set((await serverOpenLoans(tx,inventory)).map(d => Number(d.biometrico)));
         for (const j of missing) {
           if (!openLoan(chunk[j])) continue;
           const num = Number(chunk[j].biometrico);
@@ -2286,6 +2294,9 @@ async function exportToExcel() {
   const dateStr = getTodayDateString().replace(/-/g, "");
 
   if (!connected || !navigator.onLine) return showToast("Espera a que se sincronice Firebase para descargar.");
+  if (!await ensureHistory()) return;
+  if (!await syncAdminHistory(true) || !connected || state.currentUser?.role !== "admin")
+    return showToast("No se confirmó el historial de tinta y BAM. Intenta nuevamente.");
   if (!state.originalWorkbookBuffer || !window.XlsxPopulate) return exportToExcelFallback();
 
   try {
@@ -2771,8 +2782,9 @@ function updateScreensaver(force = false) {
 let biometricsChartInstance = null;
 let usersChartInstance = null;
 
-function renderAnalytics() {
+async function renderAnalytics() {
   if (typeof Chart === 'undefined') return;
+  if (!historyComplete && !await ensureHistory()) return;
 
   const logs = state.logs || [];
   const noDataMessage = document.getElementById("analytics-no-data-msg");
@@ -2881,7 +2893,8 @@ function renderAnalytics() {
   }
 
   // --- Pagination Function ---
-  window.loadMoreHistory = function() {
+  window.loadMoreHistory = async function() {
+    if (!await ensureHistory()) return;
     window.historyLimit = (window.historyLimit || 50) + 50;
     if (typeof renderAdminDashboard === 'function') {
       renderAdminDashboard();
@@ -3085,7 +3098,7 @@ async function saveUserChange(previous, next) {
     const index = users.indexOf(previous);
     if (previous && index < 0) throw Error("La lista cambió. Revisa el usuario.");
     if (next && findName(users,next)) throw Error("El usuario ya existe.");
-    if (previous && (await serverOpenLoans())
+    if (previous && (await serverOpenLoans(tx,await tx.get(inventoryRef)))
         .some(d => cleanName(d.usuario) === cleanName(previous)))
       throw Error("Antes de cambiar el nombre, cierra el préstamo de este usuario.");
     if (!previous) users.push(next);

@@ -73,6 +73,10 @@ async function run() {
       await submitInkLog({preventDefault(){}});
       await submitInternetLog({preventDefault(){}});
     });
+    assert.deepEqual(await b.evaluate(()=>[state.inkLogs.length,state.internetLogs.length]),[0,0]);
+    await b.evaluate(()=>document.querySelector('[data-target="admin-tab-ink"]').click());
+    await b.waitForFunction(()=>connected && state.inkLogs.length===1 && state.internetLogs.length===0);
+    await b.evaluate(()=>document.querySelector('[data-target="admin-tab-internet"]').click());
     await b.waitForFunction(()=>state.inkLogs.length===1 && state.internetLogs.length===1 && state.biometrics[1].internet_plan==="TEST");
     const user=await client("user");
     assert.deepEqual(await user.evaluate(()=>{
@@ -128,6 +132,90 @@ async function run() {
     assert.equal(await b.locator("#admin-biometrics-grid .card-available").count(),7);
     assert.equal(await b.evaluate(()=>state.logs.find(l=>l.id==="LOG-1700000000008").estado),"Entregado");
     assert((await request(b,8,"LUIS")).success);
+    // Emular registros de Excel y un equipo eliminado sin usar datos de producción.
+    for (let batch=0; batch<3; batch++) {
+      const writes = Array.from({length:400},(_,i)=>({update:{
+        name:"projects/demo-n134/databases/(default)/documents/logs/LOG-1500000000000-"+batch+"-"+i,
+        fields:{biometrico:{integerValue:i%2?"9":"1"},usuario:{stringValue:"ANTIGUO"},estado:{stringValue:"Activo"}}
+      }}));
+      const result=await fetch(endpoint+":commit",{method:"POST",
+        headers:{Authorization:"Bearer owner","Content-Type":"application/json"},body:JSON.stringify({writes})});
+      assert(result.ok);
+    }
+    await b.waitForFunction(()=>state.logs.length===1218);
+    assert(await b.evaluate(()=>saveUserChange(null,"ANTIGUO")));
+    assert(await b.evaluate(()=>saveUserChange("ANTIGUO","NUEVO")));
+    assert(await b.evaluate(()=>saveUserChange("NUEVO","ANTIGUO")));
+    const other=await client("user");
+    await other.evaluate(()=>{state.currentUser.name="ANTIGUO"});
+    await other.waitForFunction(()=>state.logs.length===1218 && getNextSequentialBiometric()===1);
+    assert.equal(await other.evaluate(()=>activeLoans.size),2);
+    assert.deepEqual(await other.evaluate(()=>[state.inkLogs.length,state.internetLogs.length]),[0,0]);
+    await other.reload();
+    await other.waitForFunction(()=>connected && getNextSequentialBiometric()===1);
+    await other.evaluate(()=>{state.currentUser.name="ANTIGUO"});
+    assert.equal(await other.evaluate(()=>state.logs.length+hiddenHistory),1218);
+    assert(await other.evaluate(()=>state.logs.length < 70 && !historyComplete && activeLoans.size===2));
+    await b.reload();
+    await b.waitForFunction(()=>connected && document.getElementById("stat-total-uses").innerText==="1218");
+    console.log("Registros únicos al reabrir:",await b.evaluate(()=>state.logs.length));
+    assert(await b.evaluate(()=>state.logs.length < 70 && !historyComplete));
+    const reads=[];
+    other.on("request",req=>{
+      if(req.url().includes(":batchGet")) reads.push(...req.postDataJSON().documents);
+    });
+    assert((await request(other,1,"ANTIGUO")).success);
+    await b.waitForFunction(()=>state.biometrics[0].holder==="ANTIGUO");
+    const checked=reads.filter(path=>path.includes("/logs/"));
+    assert.equal(checked.length,2);
+    assert(!checked.some(path=>path.includes("LOG-1500000000000")));
+    console.log("Documentos de préstamo consultados al reservar sobre 1218 registros:",checked.length);
+    await b.waitForFunction(()=>state.logs.length+hiddenHistory===1219 && connected);
+    assert.equal(await b.evaluate(()=>historyComplete),false);
+    const allRows = b.waitForEvent("download");
+    await b.evaluate(()=>exportToExcel());
+    const exported=xlsx.read(fs.readFileSync(await (await allRows).path()));
+    assert.equal(xlsx.utils.sheet_to_json(exported.Sheets.LOG_USO).length,1219);
+    assert.equal(xlsx.utils.sheet_to_json(exported.Sheets.LOG_TINTAS).length,1);
+    assert.equal(xlsx.utils.sheet_to_json(exported.Sheets.LOG_INTERNET).length,1);
+    await b.reload();
+    await b.waitForFunction(()=>connected && !historyComplete && state.biometrics[0].holder==="ANTIGUO");
+    assert(await b.evaluate(async()=> (await sendAction("cancel",{id:state.biometrics[0].logId,biometrico:1})).success));
+    await other.waitForFunction(()=>state.biometrics[0].status==="Disponible" && getNextSequentialBiometric()===1);
+    await b.waitForFunction(()=>state.logs.length+hiddenHistory===1218);
+    await b.evaluate(()=>window.loadMoreHistory());
+    await b.waitForFunction(()=>historyComplete && document.querySelectorAll("#history-tbody tr").length===100);
+    await b.evaluate(()=>logout());
+    await b.waitForFunction(()=>connected && !state.inkLogs.length && !state.internetLogs.length);
+    await b.evaluate(()=>{state.currentUser={role:"admin",name:"Administrador"};return syncAdminHistory(true)});
+    await b.waitForFunction(()=>connected && state.inkLogs.length===1 && state.internetLogs.length===1);
+    // Importación y búsqueda fuera de las 50 filas visibles.
+    await other.reload();
+    await other.waitForFunction(()=>connected && !historyComplete);
+    const legacyId="LOG-1450000000000-"+crypto.randomUUID();
+    assert.equal(await b.evaluate(id=>batchWriteToFirestore("logs",[
+      {id,usuario:"ARCHIVO-UNICO",biometrico:5,estado:"Entregado"}
+    ]),legacyId),1);
+    await other.waitForFunction(()=>connected && historyComplete && state.logs.length===1219);
+    await b.waitForFunction(()=>state.logs.length===1219);
+    await b.reload();
+    await b.waitForFunction(()=>connected && !historyComplete);
+    await b.evaluate(()=>{
+      const search=document.getElementById("history-search");
+      search.value="ARCHIVO-UNICO";
+      search.dispatchEvent(new Event("input"));
+    });
+    await b.waitForFunction(()=>historyComplete && document.querySelector("#history-tbody").textContent.includes("ARCHIVO-UNICO"));
+    // En el historial heredado ningún documento tiene createdAt. Simular esa
+    // condición en el índice y comprobar que se recuperan las altas posteriores.
+    await b.evaluate(()=>{
+      const idx=readLoanIndex();
+      idx.after=0;
+      localStorage.setItem(loanIndexKey,JSON.stringify(idx));
+    });
+    await b.reload();
+    await b.waitForFunction(()=>connected && !historyComplete && activeLoans.size===2);
+    assert.equal(await b.evaluate(()=>state.logs.length+hiddenHistory),1219);
     assert.deepEqual(errors,[]);
     console.log("OK: concurrencia, usuarios, préstamos, cancelación, tinta, BAM, correo, Excel, reconexión y reglas");
   } finally { await browser.close(); }
