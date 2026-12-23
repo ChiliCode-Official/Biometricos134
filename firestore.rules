@@ -1,0 +1,71 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Compatibilidad con ingreso por nombre. No autentica personas ni roles.
+    function changedOnly(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+    function equipment(n) {
+      return n in [1,2,3,4,5,6,7,8,'1','2','3','4','5','6','7','8'];
+    }
+    function validEntry() {
+      let d = request.resource.data;
+      return equipment(d.biometrico) && d.usuario is string && d.usuario.size() > 0;
+    }
+    match /app_data/users {
+      allow get: if true;
+      allow update: if changedOnly(['items']) && request.resource.data.items is list;
+    }
+    match /app_data/biometrics {
+      allow get: if true;
+      allow update: if request.resource.data.items is list &&
+        request.resource.data.items.size() >= resource.data.items.size() &&
+        (changedOnly(['items']) ||
+        (changedOnly(['lastReservation']) && request.resource.data.lastReservation is string) ||
+        (changedOnly(['lastImport']) && request.resource.data.lastImport == request.time));
+    }
+    match /app_data/email_stats {
+      function validStats() {
+        let d = request.resource.data;
+        return d.count is int && d.count >= 1 && d.count <= 200 &&
+          d.resetTimestamp is int && d.resetTimestamp > request.time.toMillis() &&
+          d.nextSendAt is int;
+      }
+      allow get: if true;
+      allow create: if validStats() && request.resource.data.count == 1 &&
+        request.resource.data.keys().hasOnly(['count','resetTimestamp','nextSendAt']);
+      allow update: if validStats() && changedOnly(['count','resetTimestamp','nextSendAt']) &&
+        ((request.resource.data.count == resource.data.get('count',0) + 1 &&
+          (resource.data.get('resetTimestamp',0) == 0 ||
+           resource.data.resetTimestamp == request.resource.data.resetTimestamp)) ||
+         (resource.data.get('resetTimestamp',0) > 0 &&
+          resource.data.resetTimestamp <= request.time.toMillis() && request.resource.data.count == 1));
+    }
+    match /logs/{id} {
+      function linkedCreation() {
+        let inventory = getAfter(/databases/$(database)/documents/app_data/biometrics).data;
+        return (inventory.get('lastReservation','') == id &&
+          request.resource.data.estado == 'Pendiente' && request.resource.data.createdAt == request.time)
+          || inventory.get('lastImport',null) == request.time;
+      }
+      allow read: if true;
+      allow create: if validEntry() && request.resource.data.estado in ['Pendiente','Activo','Entregado'] &&
+        linkedCreation();
+      allow update: if
+        (resource.data.estado == 'Pendiente' && request.resource.data.estado == 'Activo' &&
+          changedOnly(['estado','hora_salida_real']) && request.resource.data.hora_salida_real is string) ||
+        (resource.data.estado in ['Pendiente','Activo'] && request.resource.data.estado == 'Entregado' &&
+          changedOnly(['estado','fecha_entrada','hora_entrada','devuelto_por']) &&
+          request.resource.data.fecha_entrada is string && request.resource.data.hora_entrada is string);
+      allow delete: if resource.data.estado == 'Pendiente';
+    }
+    match /inkLogs/{id} {
+      allow read: if true;
+      allow create: if validEntry() && request.resource.data.fecha is string;
+    }
+    match /internetLogs/{id} {
+      allow read: if true;
+      allow create: if validEntry() && request.resource.data.fecha is string && request.resource.data.plan is string;
+    }
+  }
+}

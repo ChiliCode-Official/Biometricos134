@@ -10,23 +10,6 @@
   <link rel="manifest" href="manifest.json">
   <meta name="theme-color" content="#1C1C1E">
 
-  <!-- CACHE NUKE SCRIPT -->
-  <script>
-    if (!localStorage.getItem('cache_nuked_v60')) {
-      if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.getRegistrations().then(function (registrations) {
-          for (let registration of registrations) {
-            registration.unregister();
-          }
-        });
-      }
-      caches.keys().then(function (names) {
-        for (let name of names) caches.delete(name);
-      });
-      localStorage.setItem('cache_nuked_v60', 'true');
-      window.location.reload(true);
-    }
-  </script>
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Biométricos N134">
@@ -58,10 +41,10 @@
   <!-- Top Notification Toast -->
   <div id="toast" class="toast hidden"></div>
 
-  <!-- Cloud/Offline Connection Status Bar -->
-  <div id="connection-bar" class="connection-bar online">
+  <!-- Cloud Connection Status Bar -->
+  <div id="connection-bar" class="connection-bar loading">
     <span class="status-dot"></span>
-    <span id="connection-text">Conectado a Firebase en tiempo real</span>
+    <span id="connection-text">Conectando con Firebase…</span>
   </div>
 
   <!-- Loading Progress Bar -->
@@ -112,7 +95,7 @@
             style="margin-top: 10px; display: flex; align-items: center; justify-content: center; gap: 8px;"
             onclick="handleWebAuthn()">
             <img src="assets/icons/touch.png" alt="Biometría" style="width: 20px; height: 20px; filter: invert(1);">
-            Entrar con Biometría
+            Acceso con PIN
           </button>
         </div>
       </div>
@@ -203,9 +186,6 @@
           <div class="topbar-right">
             <button class="btn btn-secondary btn-sync" onclick="manualSync()" title="Sincronizar"><span
                 class="sync-icon">🔄</span><span class="sync-text"> Sincronizar</span></button>
-            <span id="user-offline-badge" class="offline-badge hidden"
-              style="background: #FF9500; color: white; padding: 4px 8px; border-radius: 12px; font-size: 0.8rem; font-weight: bold;">☁️
-              0</span>
           </div>
         </header>
 
@@ -822,7 +802,8 @@
   <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-firestore.js"></script>
   <script src="config.js?v=60"></script>
   <script src="excel-export-helpers.js?v=60"></script>
-  <script src="app.js?v=62"></script>
+  <script src="app.js?v=63"></script>
+  <script src="sync.js?v=63"></script>
   <script>
     // Register Service Worker for PWA
     if ('serviceWorker' in navigator) {

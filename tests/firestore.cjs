@@ -1,0 +1,115 @@
+// Ejecutar únicamente contra un emulador desechable en 127.0.0.1:18134.
+// N134_LIBS debe incluir firebase-app.js y firebase-firestore.js (8.10.1) y xlsx.full.min.js.
+const assert = require("node:assert/strict");
+const { chromium } = require("playwright");
+const fs = require("node:fs");
+const path = require("node:path");
+const root = path.resolve(__dirname, "..");
+const host = "http://127.0.0.1:18134";
+const project = "demo-n134";
+const endpoint = host + "/v1/projects/" + project + "/databases/(default)/documents";
+async function seed(id,fields) {
+  const r = await fetch(endpoint+"/app_data/"+id,{method:"PATCH",
+    headers:{Authorization:"Bearer owner","Content-Type":"application/json"},body:JSON.stringify({fields})});
+  if (!r.ok) throw Error(await r.text());
+}
+async function run() {
+  const reset = await fetch(host+"/emulator/v1/projects/demo-n134/databases/(default)/documents",{method:"DELETE"});
+  assert(reset.ok);
+  await seed("users",{items:{arrayValue:{values:[{stringValue:"ANA"}]}}});
+  await seed("biometrics",{items:{arrayValue:{values:Array.from({length:8},(_,i)=>({
+    mapValue:{fields:{biometrico:{integerValue:String(i+1)}}}
+  }))}}});
+  await seed("email_stats",{count:{integerValue:"199"},resetTimestamp:{integerValue:String(Date.now()+86400000)}});
+  const browser = await chromium.launch({channel:"chrome"});
+  const errors = [];
+  async function client(role) {
+    const page = await browser.newPage({serviceWorkers:"block"});
+    page.setDefaultTimeout(12000);
+    page.on("pageerror",e=>{errors.push(e);console.error(e)});
+    page.on("console",m=>{if(m.type()==="error") console.log(m.text().slice(0,300))});
+    await page.route("**/*",route=>{
+      const u = new URL(route.request().url());
+      if (u.origin === host && (u.pathname.startsWith("/google.") || u.pathname.startsWith("/v1/"))) return route.continue();
+      const file = path.basename(u.pathname);
+      if (["firebase-app.js","firebase-firestore.js","xlsx.full.min.js"].includes(file))
+        return route.fulfill({path:path.join(process.env.N134_LIBS,file)});
+      if (file === "config.js") return route.fulfill({contentType:"application/javascript",body:
+        'const CONFIG={FIREBASE:{projectId:"demo-n134"},EMAILJS:{SERVICE_ID:"test",TEMPLATE_ID:"test",PUBLIC_KEY:"test"}};'});
+      if (file === "app.js") return route.fulfill({contentType:"application/javascript",
+        body:fs.readFileSync(path.join(root,file),"utf8").replace("const db = firebase.firestore();",
+          'const db = firebase.firestore(); db.useEmulator("127.0.0.1",18134);')});
+      if (u.hostname === "127.0.0.1" && fs.existsSync(path.join(root,file))) return route.fulfill({path:path.join(root,file)});
+      return route.fulfill({contentType:"application/javascript",body:""});
+    });
+    await page.addInitScript(role=>{
+      localStorage.setItem("n134_session",JSON.stringify({role,name:role==="admin"?"Administrador":"ANA"}));
+      window.mailCount=0;
+      window.emailjs={init(){},async send(){window.mailCount++}};
+    },role);
+    await page.goto("http://127.0.0.1:18134/index.html");
+    await page.waitForFunction(()=>window.manualSync && connected && state.biometrics.length===8);
+    return page;
+  }
+  try {
+    const [a,b] = await Promise.all([client("admin"),client("admin")]);
+    const request = (p,num,name)=>p.evaluate(([biometrico,usuario])=>sendAction("request",{biometrico,usuario}),[num,name]);
+    const results = await Promise.all([request(a,1,"LUIS"),request(b,1,"LUIS")]);
+    assert.equal(results.filter(r=>r.success).length,1);
+    await b.waitForFunction(()=>state.logs.length===1 && state.users.includes("LUIS"));
+    assert(await a.evaluate(async()=> (await sendAction("confirm",{id:state.logs[0].id,biometrico:1})).success));
+    await b.waitForFunction(()=>state.biometrics[0].status==="Ocupado");
+    assert(await b.evaluate(async()=> (await sendAction("return",{id:state.logs[0].id,biometrico:1})).success));
+    await a.waitForFunction(()=>state.biometrics[0].status==="Disponible");
+    assert(await a.evaluate(async()=>saveUserChange(null,"MARÍA")));
+    await b.waitForFunction(()=>state.users.includes("MARÍA"));
+    assert((await request(b,2,"MARÍA")).success);
+    await a.waitForFunction(()=>state.biometrics[1].status==="Pendiente");
+    assert(await a.evaluate(async()=> (await sendAction("cancel",{id:state.biometrics[1].logId,biometrico:2})).success));
+    await a.evaluate(async()=>{
+      document.getElementById("ink-biometric").value="1";
+      document.getElementById("net-biometric").value="2";
+      document.getElementById("net-plan").value="TEST";
+      await submitInkLog({preventDefault(){}});
+      await submitInternetLog({preventDefault(){}});
+    });
+    await b.waitForFunction(()=>state.inkLogs.length===1 && state.internetLogs.length===1 && state.biometrics[1].internet_plan==="TEST");
+    const user=await client("user");
+    assert.deepEqual(await user.evaluate(()=>{
+      const all = state.biometrics;
+      return [nextInRotation(0,all),nextInRotation(8,all),nextInRotation(1,all.slice(2)),nextInRotation(2,[])];
+    }),[1,1,3,null]);
+    assert.equal((await request(user,4,"ANA")).success,false);
+    assert((await request(user,2,"ANA")).success);
+    await user.waitForFunction(()=>state.biometrics[1].status==="Pendiente");
+    assert(await user.evaluate(async()=> (await sendAction("cancel",{id:state.biometrics[1].logId,biometrico:2})).success));
+    await user.waitForFunction(()=>state.biometrics[1].status==="Disponible" && getNextSequentialBiometric()===2);
+    assert((await request(user,2,"ANA")).success);
+    await user.waitForFunction(()=>mailCount===1 && state.emailStats.count===200 && state.biometrics[1].status==="Pendiente");
+    assert.equal((await request(user,3,"ANA")).success,false);
+    assert(await user.evaluate(async()=> (await sendAction("confirm",{id:state.biometrics[1].logId,biometrico:2})).success));
+    assert(await user.evaluate(async()=> (await sendAction("return",{id:state.biometrics[1].logId,biometrico:2})).success));
+    assert((await request(user,3,"ANA")).success);
+    await b.waitForFunction(()=>state.logs.length===3 && state.biometrics[2].status==="Pendiente");
+    assert.equal(await user.evaluate(()=>mailCount),1);
+    const download = b.waitForEvent("download");
+    await b.evaluate(()=>exportToExcel());
+    const xlsx=require(path.join(process.env.N134_LIBS,"xlsx.full.min.js"));
+    const book=xlsx.read(fs.readFileSync(await (await download).path()));
+    assert.equal(xlsx.utils.sheet_to_json(book.Sheets.LOG_USO).length,3);
+    assert.equal(xlsx.utils.sheet_to_json(book.Sheets.LOG_TINTAS).length,1);
+    assert.equal(xlsx.utils.sheet_to_json(book.Sheets.LOG_INTERNET)[0].plan,"TEST");
+    assert.equal(await a.evaluate(async()=>batchWriteToFirestore("logs",[{id:"LOG-123-"+crypto.randomUUID(),usuario:"ANA",biometrico:5,estado:"Entregado"}])),1);
+    await b.waitForFunction(()=>state.logs.length===4);
+    await b.context().setOffline(true);
+    await b.waitForFunction(()=>!connected);
+    assert.equal((await request(b,6,"LUIS")).success,false);
+    await b.context().setOffline(false);
+    await b.waitForFunction(()=>connected);
+    assert.equal(await b.evaluate(()=>state.logs.length),4);
+    assert.equal(await b.evaluate(async()=>{try{await loans.doc(state.logs.find(l=>l.biometrico===5).id).delete();return false}catch(e){return e.code==="permission-denied"}}),true);
+    assert.deepEqual(errors,[]);
+    console.log("OK: concurrencia, usuarios, préstamos, cancelación, tinta, BAM, correo, Excel, reconexión y reglas");
+  } finally { await browser.close(); }
+}
+run().catch(err=>{console.error(err);process.exitCode=1});

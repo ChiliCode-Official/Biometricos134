@@ -8,7 +8,7 @@ const db = firebase.firestore();
 
 // --- Global State ---
 let state = {
-  connectionMode: "online", // "online" | "demo"
+
   currentUser: null,      // { name: "", role: "user" | "admin" }
   biometrics: [],         // Inventario de 8 equipos y su estado actual
   logs: [],               // Historial de préstamos (LOG_USO)
@@ -111,7 +111,6 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 });
 
-
 // --- Initialization ---
 document.addEventListener("DOMContentLoaded", () => {
   initApp();
@@ -124,69 +123,20 @@ let ptrCurrentY = 0;
 let isPulling = false;
 const ptrIndicator = document.getElementById('pull-to-refresh-indicator');
 
-// --- Notification Polling Variables ---
-let notificationPollingTimer = null;
-let lastKnownLogs = [];
-
-// --- Offline Queue ---
-let offlineQueue = JSON.parse(localStorage.getItem('n134_offline_queue')) || [];
-
-function updateOfflineBadge() {
-  const cnt = offlineQueue.length;
-  const userBadge = document.getElementById('user-offline-badge');
-  const adminBadge = document.getElementById('admin-offline-badge');
-  if (userBadge) {
-    userBadge.style.display = cnt > 0 ? 'inline-block' : 'none';
-    userBadge.innerText = `☁️ ${cnt} pte.`;
-  }
-  if (adminBadge) {
-    adminBadge.style.display = cnt > 0 ? 'inline-block' : 'none';
-    adminBadge.innerText = `☁️ ${cnt} pte.`;
-  }
-}
-
-async function processOfflineQueue() {
-  if (state.connectionMode !== "online" || offlineQueue.length === 0) return;
-  if (!navigator.onLine) return; // Prevent processing if totally offline
-  
-  showToast(`Sincronizando ${offlineQueue.length} acciones pendientes...`);
-  const queueToProcess = [...offlineQueue];
-  offlineQueue = [];
-  localStorage.setItem('n134_offline_queue', JSON.stringify(offlineQueue));
-  updateOfflineBadge();
-  
-  let successCount = 0;
-  for (const item of queueToProcess) {
-    try {
-      const queryParams = new URLSearchParams({ action: item.action, ...item.payload, _t: Date.now() }).toString();
-      const res = await fetch(`${CONFIG.GOOGLE_SHEET_API_URL}?${queryParams}`);
-      if (res.ok) successCount++;
-    } catch (e) {
-      console.error("Fallo re-intento de offline item:", item);
-      offlineQueue.push(item); // Vuelve a la cola si falla
-    }
-  }
-  localStorage.setItem('n134_offline_queue', JSON.stringify(offlineQueue));
-  updateOfflineBadge();
-  if (successCount > 0) {
-    loadDatabase(); // Actualizar todo tras sincronizar exitosamente
-    showToast(`${successCount} acciones sincronizadas correctamente con la nube.`);
-  }
-}
-
-window.addEventListener('online', processOfflineQueue);
-
 // --- Core App Init ---
 async function initApp() {
-  updateOfflineBadge();
+
   // 1. Detectar si hay sesión guardada en localStorage
   const savedSession = localStorage.getItem("n134_session");
   if (savedSession) {
-    state.currentUser = JSON.parse(savedSession);
+    try {
+      const session = JSON.parse(savedSession);
+      if (session?.name && ["admin","user"].includes(session.role)) state.currentUser = session;
+    } catch { localStorage.removeItem("n134_session"); }
     if (state.currentUser && state.currentUser.role === "admin") {
       document.body.classList.add("admin-mode");
       requestNotificationPermission();
-      startNotificationPolling();
+
     }
   }
 
@@ -196,27 +146,9 @@ async function initApp() {
     initEmailJSProgress();
   }
 
-  // 2. Determinar modo de conexión
-  if (CONFIG.GOOGLE_SHEET_API_URL && CONFIG.GOOGLE_SHEET_API_URL.trim() !== "") {
-    state.connectionMode = "online";
-    updateConnectionBar("loading", "Revisando biométricos en la nube...");
-  } else {
-    state.connectionMode = "demo";
-    updateConnectionBar("demo", "Falta URL de Google Sheets en config.js");
-  }
-
-  // Render inicial vacío (Skeletons)
   renderSkeletons();
   populateExitTimeDropdown();
-
-  // 3. Cargar Base de Datos (Nube) sin bloquear la UI
-  loadDatabase().then(() => {
-    renderBiometrics();
-    updateSequentialSuggestion();
-    if (state.currentUser && state.currentUser.role === "admin") {
-      renderAdminDashboard();
-    }
-  });
+  startSync();
 
   // 4. Mostrar vista según sesión
   if (state.currentUser) {
@@ -325,7 +257,6 @@ function setupEventListeners() {
     };
     
     const stopSeqHold = () => {
-      if (btnRequestSequential.disabled) return;
       btnRequestSequential.classList.remove("holding");
       clearTimeout(seqHoldTimer);
       cancelAnimationFrame(holdAnimFrame);
@@ -417,310 +348,27 @@ function setupEventListeners() {
   // Pull to Refresh deshabilitado (causaba recargas accidentales en móvil)
 }
 
-/* ==========================================================================
-   DATABASE MANAGEMENT (CLOUD & LOCAL)
-   ========================================================================== */
-
-async function loadDatabase() {
-  const progressContainer = document.getElementById("loading-progress-container");
-  const progressBar = document.getElementById("loading-progress-bar");
-  
-  // Renderizar Skeletons iniciales
-  renderSkeletons();
-
-  if (state.connectionMode === "online") {
-    try {
-      if (progressContainer && progressBar) {
-        progressContainer.style.display = "block";
-        progressBar.style.width = "50%";
-      }
-      
-      // One-time migration check
-      try {
-        const usersDoc = await db.collection("app_data").doc("users").get();
-        if (!usersDoc.exists) {
-          showToast("Intentando migrar datos desde Google Sheets...", 4000);
-          // We use the GAS URL one last time
-          const GAS_URL = "https://script.google.com/macros/s/AKfycbyLCY0-n8eDaOab0XYm3dlEDvzIXdaWa_jANMsfeWVuWKKe0t1I7KsotYs2Ri5fG1h2sA/exec";
-          const response = await fetch(`${GAS_URL}?action=getDatabase&_t=${Date.now()}`);
-          if (response.ok) {
-            const oldDb = await response.json();
-            if (oldDb && oldDb.success) {
-              const normalizedUsers = oldDb.users.map(u => typeof u === "object" && u !== null ? (u.nombre || u.name || "") : u).filter(Boolean);
-              await db.collection("app_data").doc("users").set({ items: normalizedUsers });
-              await db.collection("app_data").doc("biometrics").set({ items: oldDb.biometrics });
-
-              const batch = db.batch();
-              if (oldDb.logs) oldDb.logs.forEach(log => {
-                batch.set(db.collection("logs").doc(log.id), log);
-              });
-              if (oldDb.inkLogs) oldDb.inkLogs.forEach(log => {
-                batch.set(db.collection("inkLogs").doc(log.id), log);
-              });
-              if (oldDb.internetLogs) oldDb.internetLogs.forEach(log => {
-                batch.set(db.collection("internetLogs").doc(log.id), log);
-              });
-              await batch.commit();
-              showToast("¡Migración a Firebase exitosa!", 3000);
-            } else {
-              throw new Error("Datos devueltos por Google Sheets no válidos.");
-            }
-          } else {
-            throw new Error("Fallo en la petición a Google Sheets.");
-          }
-        }
-      } catch (migrationErr) {
-        console.warn("No se pudo migrar automáticamente de Google Sheets:", migrationErr);
-        // Para romper el bucle de migración fallida, inicializamos Firebase con los valores por defecto del config
-        try {
-          await db.collection("app_data").doc("users").set({ items: CONFIG.USUARIOS });
-          await db.collection("app_data").doc("biometrics").set({ items: JSON.parse(JSON.stringify(CONFIG.BIOMETRICOS)) });
-          console.log("Firebase inicializado con datos por defecto de config.js");
-        } catch (initErr) {
-          console.error("Fallo al inicializar Firebase por defecto:", initErr);
-        }
-      }
-
-      // Initialize real-time listeners
-      initFirebaseListeners();
-
-      updateConnectionBar("online", "Conectado a Firebase en tiempo real");
-      if (progressContainer && progressBar) {
-        progressBar.style.width = "100%";
-        setTimeout(() => {
-          progressContainer.style.display = "none";
-          progressBar.style.width = "0%";
-        }, 600);
-      }
-    } catch (err) {
-      console.error("Error al conectar con Firebase:", err);
-      if (progressContainer) progressContainer.style.display = "none";
-      updateConnectionBar("offline", "Error de conexión. Trabajando offline.");
-    }
-  }
-}
-
-let _firebaseListenersInitialized = false;
-function initFirebaseListeners() {
-  if (_firebaseListenersInitialized) {
-    console.log("Firebase listeners already initialized, skipping.");
-    return;
-  }
-  _firebaseListenersInitialized = true;
-  db.collection("app_data").doc("users").onSnapshot(doc => {
-    if (doc.exists) {
-      state.users = doc.data().items || [];
-    }
-    if (!state.users || state.users.length === 0) {
-      state.users = CONFIG.USUARIOS;
-    }
-    saveLocalBackup();
-    
-    // Si la vista de gestión de usuarios está abierta, actualizar la lista en tiempo real
-    const manageUsersView = document.getElementById('manage-users-view');
-    if (manageUsersView && manageUsersView.classList.contains('active')) {
-      if (typeof renderUserList === "function") renderUserList();
-    }
-  });
-  
-  db.collection("app_data").doc("email_stats").onSnapshot(doc => {
-    if (doc.exists) {
-      state.emailStats = doc.data();
-      initEmailJSProgress();
-    }
-  });
-
-  db.collection("app_data").doc("biometrics").onSnapshot(doc => {
-    if (doc.exists) {
-      state.biometrics = doc.data().items || [];
-      recalculateBiometricStates();
-      renderBiometrics();
-      updateSequentialSuggestion();
-    } else {
-      state.biometrics = JSON.parse(JSON.stringify(CONFIG.BIOMETRICOS));
-    }
-    saveLocalBackup();
-  });
-  
-  db.collection("logs").onSnapshot(snap => {
-    const newLogs = snap.docs.map(doc => ({ id: doc.id, ...doc.data() })).sort((a, b) => {
-        function parseId(id) {
-          const parts = id.split('-');
-          let ts = 0;
-          if (parts[1] === "NaN") {
-            ts = parseInt(parts[2], 10) || 0;
-          } else {
-            ts = parseInt(parts[1], 10) || 0;
-          }
-          // Fix for misparsed future dates from Excel (e.g. Dec 2026 instead of May 2026)
-          // If the timestamp is in the future (more than 1 day from now), it's malformed.
-          // Treat it as timestamp 0 so it sorts as oldest and doesn't override current actions.
-          if (ts > Date.now() + 86400000) {
-            ts = 0;
-          }
-          return ts;
-        }
-        return parseId(a.id) - parseId(b.id);
-      });
-    
-    // Trigger real-time notifications on admin devices if we already have initial logs loaded
-    if (state.logs && state.logs.length > 0) {
-      checkNotificationChanges(state.logs, newLogs);
-    }
-
-    state.logs = newLogs;
-    lastKnownLogs = JSON.parse(JSON.stringify(state.logs));
-    recalculateBiometricStates();
-    renderBiometrics();
-    updateSequentialSuggestion();
-    if (state.currentUser && state.currentUser.role === "admin") {
-      renderAdminDashboard();
-    }
-    saveLocalBackup();
-  });
-  
-  db.collection("inkLogs").onSnapshot(snap => {
-    state.inkLogs = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-  });
-  
-  db.collection("internetLogs").onSnapshot(snap => {
-    state.internetLogs = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-  });
-}
-
-// Sync Manual
-window.manualSync = async function() {
-  await processOfflineQueue();
-  await loadDatabase();
-  renderBiometrics();
-  if (state.currentUser && state.currentUser.role === "admin") {
-    renderAdminDashboard();
-  }
-};
-
-// Recalcular estado de los biométricos con base en LOG_USO
-function recalculateBiometricStates() {
-  // Inicializar todos como disponible
-  state.biometrics.forEach(b => {
-    b.status = "Disponible";
-    b.holder = "";
-    b.time = "";
-    b.logId = "";
-  });
-
-  // Recorrer logs de uso y aplicar el estado secuencialmente
-  state.logs.forEach(log => {
-    const bioNum = parseInt(log.biometrico);
-    const bio = state.biometrics.find(b => b.biometrico == bioNum);
-    if (bio) {
-      if (log.estado === "Activo") {
-        bio.status = "Ocupado";
-        bio.holder = log.usuario;
-        bio.time = log.hora_salida_solicitada;
-        bio.logId = log.id;
-      } else if (log.estado === "Pendiente") {
-        bio.status = "Pendiente";
-        bio.holder = log.usuario;
-        bio.time = log.hora_salida_solicitada || "Pendiente";
-        bio.logId = log.id;
-      } else if (log.estado === "Entregado") {
-        bio.status = "Disponible";
-        bio.holder = "";
-        bio.time = "";
-        bio.logId = "";
-      }
-    }
-  });
-}
-
-// Carga base de datos desde localStorage
-function loadLocalDatabase() {
-  const localDb = localStorage.getItem("n134_local_db");
-  if (localDb) {
-    const db = JSON.parse(localDb);
-    state.users = db.users || CONFIG.USUARIOS;
-    state.biometrics = db.biometrics || JSON.parse(JSON.stringify(CONFIG.BIOMETRICOS));
-    state.logs = db.logs || [];
-    state.inkLogs = db.inkLogs || [];
-    state.internetLogs = db.internetLogs || [];
-    recalculateBiometricStates();
-  } else {
-    // Inicializar base de datos local vacía con el config.js
-    state.users = CONFIG.USUARIOS;
-    state.biometrics = JSON.parse(JSON.stringify(CONFIG.BIOMETRICOS));
-    state.biometrics.forEach(b => {
-      b.status = "Disponible";
-      b.holder = "";
-      b.time = "";
-      b.logId = "";
-    });
-    state.logs = [];
-    state.inkLogs = [];
-    state.internetLogs = [];
-    saveLocalBackup();
-  }
-}
-
-// Guarda una copia local en localStorage con debounce para evitar bloqueos del hilo principal
-let _saveBackupDebounceTimer = null;
-function saveLocalBackup(immediate = false) {
-  const performSave = () => {
-    try {
-      const dbToSave = {
-        users: state.users,
-        biometrics: state.biometrics,
-        logs: state.logs,
-        inkLogs: state.inkLogs,
-        internetLogs: state.internetLogs
-      };
-      localStorage.setItem("n134_local_db", JSON.stringify(dbToSave));
-    } catch (err) {
-      console.warn("Aviso al guardar backup local en localStorage:", err);
-    }
-  };
-
-  if (immediate) {
-    if (_saveBackupDebounceTimer) clearTimeout(_saveBackupDebounceTimer);
-    performSave();
-    return;
-  }
-
-  if (_saveBackupDebounceTimer) clearTimeout(_saveBackupDebounceTimer);
-  _saveBackupDebounceTimer = setTimeout(performSave, 350);
-}
-
+// La sincronización con Firestore se gestiona en sync.js.
 
 // Lógica de desglose rotativo secuencial ("Gasto a la par")
-function getNextSequentialBiometric() {
-  // 1. Encontrar el número del último biométrico asignado en el historial logs, ignorando los Cancelados
-  let lastAssignedNum = 0;
-  // Recorremos los logs de atrás hacia adelante para ver el último biométrico solicitado
-  for (let i = state.logs.length - 1; i >= 0; i--) {
-    // Ignorar logs cancelados para no tomarlos en cuenta en la secuencia
-    if (state.logs[i].estado === "Cancelado" || state.logs[i].estado === "Cancelada") continue;
-    
-    const num = parseInt(state.logs[i].biometrico);
-    if (!isNaN(num) && num >= 1 && num <= 8) {
-      lastAssignedNum = num;
-      break;
-    }
+function lastAssignedNumber() {
+  for (let i=state.logs.length-1; i>=0; i--) {
+    const row = state.logs[i];
+    if (["Cancelado","Cancelada"].includes(row.estado)) continue;
+    const n = Number(row.biometrico);
+    if (n >= 1 && n <= 8) return n;
   }
-
-  // 2. Determinar la secuencia a partir del último biométrico
-  // Si no hay asignación previa, empezamos en 1
-  let currentNum = lastAssignedNum === 0 ? 1 : (lastAssignedNum % 8) + 1;
-
-  // 3. Probar disponibilidad en secuencia circular
-  for (let step = 0; step < 8; step++) {
-    const bio = state.biometrics.find(b => b.biometrico == currentNum);
-    if (bio && bio.status === "Disponible") {
-      return currentNum;
-    }
-    currentNum = (currentNum % 8) + 1;
+  return 0;
+}
+function nextInRotation(last, available) {
+  for (let step=0; step<8; step++) {
+    const number = (last + step) % 8 + 1;
+    if (available.some(b => Number(b.biometrico) === number)) return number;
   }
-
-  // Si ninguno está disponible, retornar null
   return null;
+}
+function getNextSequentialBiometric() {
+  return nextInRotation(lastAssignedNumber(),state.biometrics.filter(b => b.status === "Disponible"));
 }
 
 // Actualiza el texto en la UI con el biométrico sugerido
@@ -777,140 +425,17 @@ function renderSkeletons() {
   });
 }
 
-// Enviar comandos al Backend en segundo plano sin bloquear al usuario
-async function sendAction(action, payload) {
-  if (state.connectionMode !== "online") {
-    showToast("Aplicación en modo Demo/Offline. Conéctate para guardar.", 3000);
-    return { success: true };
-  }
-
-  setButtonsState(false);
-  showToast("Guardando...", 2500);
-
-  try {
-    let localLogId = "LOG-" + new Date().getTime();
-    const dateStr = getTodayDateString();
-    const timeStr = getNowTimeString();
-
-    if (action === "request") {
-      const creadoPor = (state.currentUser && state.currentUser.role === "admin") ? "admin" : "user";
-      await db.collection("logs").doc(localLogId).set({
-        biometrico: payload.biometrico,
-        usuario: payload.usuario,
-        fecha_salida: dateStr,
-        hora_salida_solicitada: payload.hora_salida || "Al momento",
-        hora_salida_real: "",
-        fecha_entrada: "",
-        hora_entrada: "",
-        estado: "Pendiente",
-        devuelto_por: "",
-        creado_por: creadoPor
-      });
-      // SOLO si un pasante solicita un biométrico, se envía el correo electrónico
-      if (creadoPor === "user") {
-        sendAdminEmail(
-          `Nuevo Préstamo: Biométrico ${payload.biometrico}`,
-          `El usuario ${payload.usuario} ha solicitado el Biométrico ${payload.biometrico} para las ${payload.hora_salida || 'Al momento'}.`
-        );
-      }
-    } else if (action === "return") {
-      await db.collection("logs").doc(payload.id).update({
-        fecha_entrada: dateStr,
-        hora_entrada: timeStr,
-        estado: "Entregado",
-        devuelto_por: payload.usuario_retorno || "Admin"
-      });
-    } else if (action === "logInk") {
-      await db.collection("inkLogs").doc("INK-" + new Date().getTime()).set({
-        biometrico: payload.biometrico,
-        fecha: dateStr + " " + timeStr,
-        usuario: payload.usuario,
-        observaciones: payload.observaciones
-      });
-    } else if (action === "logInternet") {
-      await db.collection("internetLogs").doc("NET-" + new Date().getTime()).set({
-        biometrico: payload.biometrico,
-        fecha: dateStr + " " + timeStr,
-        usuario: payload.usuario,
-        plan: payload.plan,
-        observaciones: payload.observaciones
-      });
-      const bio = state.biometrics.find(b => b.biometrico == payload.biometrico);
-      if (bio) {
-        bio.internet_plan = payload.plan;
-        await db.collection("app_data").doc("biometrics").set({ items: sanitizeForFirestore(state.biometrics) });
-      }
-    } else if (action === "cancel") {
-      await db.collection("logs").doc(payload.id).delete();
-    } else if (action === "confirm") {
-      await db.collection("logs").doc(payload.id).update({
-        estado: "Activo",
-        hora_salida_real: timeStr
-      });
-    }
-
-    // La UI se actualiza automáticamente vía onSnapshot de Firebase.
-    // NO se hace ninguna modificación local aquí — toda la fuente de verdad es Firestore.
-    setButtonsState(true);
-    hideToast();
-    return { success: true };
-  } catch (err) {
-    console.error("Error al guardar en Firebase:", err);
-    setButtonsState(true);
-    hideToast();
-    showToast("Error al guardar los datos. Revisa tu conexión.", 3000);
-    
-    // We can still push to offline queue if needed, but Firestore handles offline persistence automatically 
-    // if enablePersistence() is called, which we can rely on or just let it fail gracefully.
-    return { success: false, error: err };
-  }
-}
-
 /* ==========================================================================
    EMAILJS LOGIC
    ========================================================================== */
-function initEmailJSProgress() {
+function emailPeriod(stats = {}) {
   const now = new Date();
-  
-  // Próxima fecha de reinicio (día 13 de cada mes a las 00:00)
-  const nextResetDate = new Date(now.getFullYear(), now.getMonth(), 13);
-  if (now.getDate() >= 13) {
-    nextResetDate.setMonth(nextResetDate.getMonth() + 1);
-  }
-  nextResetDate.setHours(0, 0, 0, 0);
-
-  let savedData = state.emailStats;
-  if (!savedData) {
-    savedData = JSON.parse(localStorage.getItem('n134_email_stats'));
-  }
-  
-  if (!savedData) {
-    savedData = { count: 0, resetTimestamp: nextResetDate.getTime() };
-    state.emailStats = savedData;
-    if (state.connectionMode === "online" && db) {
-      db.collection("app_data").doc("email_stats").set(savedData);
-    }
-  } else {
-    state.emailStats = savedData;
-    // Únicamente reiniciar si ya existía un resetTimestamp anterior y la fecha actual ya lo superó
-    if (savedData.resetTimestamp && savedData.resetTimestamp > 0 && now.getTime() >= savedData.resetTimestamp) {
-      savedData.count = 0;
-      savedData.resetTimestamp = nextResetDate.getTime();
-      if (state.connectionMode === "online" && db) {
-        db.collection("app_data").doc("email_stats").set(savedData);
-      } else {
-        localStorage.setItem('n134_email_stats', JSON.stringify(savedData));
-      }
-    } else if (!savedData.resetTimestamp || savedData.resetTimestamp === 0) {
-      // Preservar el contador existente y asignar la próxima fecha de reinicio
-      savedData.resetTimestamp = nextResetDate.getTime();
-      if (state.connectionMode === "online" && db) {
-        db.collection("app_data").doc("email_stats").set(savedData);
-      }
-    }
-  }
-
-  updateEmailProgressUI(savedData.count || 0);
+  const next = new Date(now.getFullYear(), now.getMonth() + (now.getDate() >= 13 ? 1 : 0), 13);
+  if (stats.resetTimestamp > now.getTime()) return stats;
+  return {count:stats.resetTimestamp ? 0 : (stats.count || 0),resetTimestamp:next.getTime()};
+}
+function initEmailJSProgress() {
+  updateEmailProgressUI(emailPeriod(state.emailStats).count || 0);
 }
 
 function updateEmailProgressUI(count) {
@@ -921,50 +446,34 @@ function updateEmailProgressUI(count) {
     const percentage = Math.min((count / max) * 100, 100);
     progressBar.style.width = `${percentage}%`;
     progressText.innerText = `${count} / ${max}`;
-    if (percentage > 90) progressBar.style.background = "#FF3B30";
+    progressBar.style.background = percentage > 90 ? "#FF3B30" : "linear-gradient(90deg, #34c759, #FF9500)";
   }
 }
 
-function sendAdminEmail(subject, message) {
-  console.log("Intentando enviar correo...", { subject, message });
-  if (!CONFIG.EMAILJS.SERVICE_ID || CONFIG.EMAILJS.SERVICE_ID === "SERVICE_ID_AQUI") {
-    console.warn("EmailJS SERVICE_ID no configurado.");
-    return;
-  }
-  
-  let savedData = state.emailStats;
-  if (!savedData) {
-    savedData = JSON.parse(localStorage.getItem('n134_email_stats')) || { count: 0, resetTimestamp: 0 };
-  }
-
-  if (savedData.count >= 200) {
-    console.warn("L�mite de correos gratis de EmailJS alcanzado (200).");
-    return;
-  }
-  
-  const templateParams = {
-    subject: subject,
-    message: message,
-    company_name: "Notar�a 134",
-    website_link: window.location.href
-  };
-  
-  console.log("Enviando par�metros a EmailJS:", templateParams);
-  emailjs.send(CONFIG.EMAILJS.SERVICE_ID, CONFIG.EMAILJS.TEMPLATE_ID, templateParams, CONFIG.EMAILJS.PUBLIC_KEY)
-    .then(() => {
-      console.log("Correo enviado con �xito.");
-      savedData.count++;
-      if (state.connectionMode === "online" && typeof db !== "undefined") {
-        db.collection("app_data").doc("email_stats").set(savedData);
-      } else {
-        localStorage.setItem('n134_email_stats', JSON.stringify(savedData));
-      }
-      updateEmailProgressUI(savedData.count);
-    })
-    .catch((err) => {
-      console.error("Fallo al enviar el correo:", err);
-      showToast("Error EmailJS: " + (err.text || err.message || JSON.stringify(err)), 6000);
+// El contador representa intentos reservados, incluso si se pierde la respuesta.
+async function sendAdminEmail(subject, message) {
+  try {
+    if (!window.emailjs || !CONFIG.EMAILJS.SERVICE_ID || !CONFIG.EMAILJS.TEMPLATE_ID || !CONFIG.EMAILJS.PUBLIC_KEY)
+      throw Error("EmailJS no está disponible.");
+    const slot = await transact(async tx => {
+      const stats = emailPeriod((await tx.get(statsRef)).data());
+      const count = Number(stats.count || 0);
+      if (!Number.isInteger(count) || count < 0 || count >= 200) throw Error("Cuota de correo agotada o inválida.");
+      const at = Math.max(Date.now(), Number(stats.nextSendAt || 0));
+      if (at > Date.now() + 15000) throw Error("El servicio de correo está ocupado.");
+      tx.set(statsRef,{count:count+1,resetTimestamp:stats.resetTimestamp,nextSendAt:at+1200},{merge:true});
+      return at;
     });
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, slot - Date.now())));
+    requireServer();
+    await emailjs.send(CONFIG.EMAILJS.SERVICE_ID, CONFIG.EMAILJS.TEMPLATE_ID, {
+      subject, message, company_name:"Notaría 134",website_link:location.href
+    },{publicKey:CONFIG.EMAILJS.PUBLIC_KEY});
+  } catch (err) {
+    console.warn("Aviso de préstamo sin confirmar",err);
+    showToast("Solicitud registrada. " + (err.status === 429 ? "EmailJS alcanzó su límite." :
+      err.message || "No se confirmó el correo al administrador."),6000);
+  }
 }
 
 /* ==========================================================================
@@ -985,6 +494,12 @@ function switchLoginTab(role) {
 }
 
 // Normalización de texto para búsqueda (ignora acentos)
+function escapeHtml(value) {
+  const span = document.createElement("span");
+  span.textContent = value ?? "";
+  return span.innerHTML;
+}
+
 function normalizeText(text) {
   return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 }
@@ -994,6 +509,7 @@ function handleUserSearch(e) {
   const query = normalizeText(e.target.value);
   const list = document.getElementById("user-results");
   const loginBtn = document.getElementById("btn-login-user");
+  loginBtn.disabled = !findName(state.users,e.target.value);
   list.innerHTML = "";
   
   // Si está vacío, mostrar los primeros 5 usuarios por defecto para que puedan seleccionar
@@ -1058,7 +574,8 @@ function handleAdminUserSearch(e) {
 
 // Iniciar sesión como Usuario
 function loginAsUser() {
-  const name = document.getElementById("user-search").value.trim();
+  if (!connected) return showToast("Espera a que se sincronice Firebase.");
+  const name = findName(state.users,document.getElementById("user-search").value) || "";
   if (name === "" || !state.users.includes(name)) {
     showToast("Por favor selecciona un usuario válido.");
     return;
@@ -1090,7 +607,7 @@ async function sha256(message) {
 async function loginAsAdmin() {
   const pin = document.getElementById("admin-pin").value;
   const hash = await sha256(pin);
-  if (pin === "134134" || (hash && hash === CONFIG.ADMIN_PIN_HASH)) {
+  if (hash && hash === CONFIG.ADMIN_PIN_HASH) {
     state.currentUser = { name: "Administrador", role: "admin" };
     localStorage.setItem("n134_session", JSON.stringify(state.currentUser));
     document.body.classList.add("admin-mode");
@@ -1114,7 +631,7 @@ async function loginAsAdmin() {
     
     // Notifications init
     requestNotificationPermission();
-    startNotificationPolling();
+
   } else {
     showToast("PIN incorrecto. Intenta de nuevo.");
   }
@@ -1122,10 +639,11 @@ async function loginAsAdmin() {
 
 // Cerrar Sesión
 function logout() {
+  closeModal();
   state.currentUser = null;
   localStorage.removeItem("n134_session");
   document.body.classList.remove("admin-mode");
-  stopNotificationPolling();
+
   
   // Limpiar campos de login
   document.getElementById("user-search").value = "";
@@ -1362,11 +880,9 @@ function createActiveEquipmentChecklist(bio) {
     </div>
   `;
   
-  // Attach Hold-to-Confirm logic after element is created (done in render loop or here)
-  setTimeout(() => {
-    const btn = document.getElementById(`btn-return-${bio.biometrico}`);
-    if (!btn) return;
-    
+  const btn = card.querySelector("#btn-return-" + bio.biometrico);
+  if (btn) {
+    const {logId,biometrico} = bio;
     let holdTimer;
     const holdDuration = 1500; // 1.5 seconds
     
@@ -1376,11 +892,7 @@ function createActiveEquipmentChecklist(bio) {
       btn.classList.add("holding");
       holdTimer = setTimeout(() => {
         btn.classList.remove("holding");
-        triggerReturn(bio.logId, bio.biometrico);
-        // Shoot confetti on success!
-        if(typeof confetti === 'function') {
-          confetti({ particleCount: 100, spread: 70, origin: { y: 0.6 }, colors: [getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()] });
-        }
+        if (btn.isConnected && !btn.disabled) triggerReturn(logId, biometrico);
       }, holdDuration);
     };
     
@@ -1398,8 +910,7 @@ function createActiveEquipmentChecklist(bio) {
     btn.addEventListener("touchend", stopHold);
     btn.addEventListener("touchcancel", stopHold);
     
-  }, 0);
-  
+  }
   return card;
 }
 
@@ -1422,9 +933,14 @@ function renderBiometrics() {
   const userActiveSection = document.getElementById("user-active-equipment-section");
   const userActiveGrid = document.getElementById("user-active-equipment-container");
   
+  document.querySelectorAll(".bio-card").forEach(el => el.vanillaTilt?.destroy());
   if (userGrid) userGrid.innerHTML = "";
   if (adminGrid) adminGrid.innerHTML = "";
-  if (userActiveGrid) userActiveGrid.innerHTML = "";
+  const checked = new Map();
+  for (const card of userActiveGrid.querySelectorAll("[data-loan]")) {
+    checked.set(card.dataset.loan, Array.from(card.querySelectorAll("input"), el => el.checked));
+  }
+  userActiveGrid.replaceChildren();
   
   const oldReminder = document.getElementById("pending-reminder");
   if (oldReminder) oldReminder.remove();
@@ -1432,13 +948,11 @@ function renderBiometrics() {
   let hasActiveEquipment = false;
 
   state.biometrics.forEach(bio => {
-    // 1. Crear tarjeta para Usuarios
-    const userCard = createBiometricCard(bio, "user");
-    if (userGrid) userGrid.appendChild(userCard);
-
-    // 2. Crear tarjeta para Administrador
-    const adminCard = createBiometricCard(bio, "admin");
-    if (adminGrid) adminGrid.appendChild(adminCard);
+    if (state.currentUser?.role === "admin") {
+      adminGrid?.appendChild(createBiometricCard(bio, "admin"));
+    } else if (state.currentUser?.role === "user") {
+      userGrid?.appendChild(createBiometricCard(bio, "user"));
+    }
 
     // 3. Crear tarjeta activa con checklist si el usuario actual es el poseedor
     const holderNorm = (bio.holder || "").trim().toLowerCase();
@@ -1448,7 +962,12 @@ function renderBiometrics() {
        holderNorm === currentNorm) {
       hasActiveEquipment = true;
       const activeCard = createActiveEquipmentChecklist(bio);
-      if (userActiveGrid) userActiveGrid.appendChild(activeCard);
+      activeCard.dataset.loan = bio.logId;
+      userActiveGrid.appendChild(activeCard);
+      if (checked.has(bio.logId)) {
+        activeCard.querySelectorAll("input").forEach((el,i) => el.checked = !!checked.get(bio.logId)[i]);
+        checkReturnChecklist(bio.biometrico);
+      }
     }
 
     // 4. Recordatorio de equipo pendiente para pasantes
@@ -1657,7 +1176,7 @@ function createBiometricCard(bio, role) {
         ${!isAvailable ? `
         <div class="holder-box" style="${isPending ? 'border-left-color: #FF9500;' : ''}">
           <span class="holder-label">${isPending ? 'Solicitud Pendiente:' : 'En uso por:'}</span>
-          <span class="holder-name">${bio.holder || 'En proceso'}</span>
+          <span class="holder-name">${escapeHtml(bio.holder || 'En proceso')}</span>
           <span class="holder-time">${isPending ? 'Preparando equipo...' : `Salida programada: ${bio.time}`}</span>
         </div>` : ''}
       </div>
@@ -1718,7 +1237,7 @@ function createBiometricCard(bio, role) {
       ${!isAvailable ? `
       <div class="holder-box">
         <span class="holder-label">En uso por:</span>
-        <span class="holder-name">${bio.holder}</span>
+        <span class="holder-name">${escapeHtml(bio.holder)}</span>
         <span class="holder-time">Salida programada: ${bio.time}</span>
       </div>` : ''}
 
@@ -1760,7 +1279,7 @@ function renderAdminDashboard() {
   // Actualizar métricas
   const totalUses = state.logs.length;
   const occupiedCount = state.biometrics.filter(b => b.status === "Ocupado" || b.status === "Pendiente").length;
-  const availableCount = 8 - occupiedCount;
+  const availableCount = state.biometrics.length - occupiedCount;
 
   const statTotal = document.getElementById("stat-total-uses");
   const statOcc = document.getElementById("stat-occupied");
@@ -1777,7 +1296,12 @@ function renderAdminDashboard() {
       tbody.innerHTML = `<tr><td colspan="9" class="text-center">No hay registros aún</td></tr>`;
     } else {
       window.historyLimit = window.historyLimit || 50;
-      const sortedLogs = [...state.logs].reverse().slice(0, window.historyLimit);
+      const query = normalizeText(document.getElementById("history-search").value.trim());
+      const sortedLogs = [];
+      for (let i = state.logs.length - 1; i >= 0 && sortedLogs.length < window.historyLimit; i--) {
+        const row = state.logs[i];
+        if (!query || normalizeText([row.usuario,"Bio " + row.biometrico,row.fecha_salida,row.estado,row.fecha_entrada].join(" ")).includes(query)) sortedLogs.push(row);
+      }
       const fragment = document.createDocumentFragment();
       sortedLogs.forEach(log => {
         const tr = document.createElement("tr");
@@ -1785,15 +1309,15 @@ function renderAdminDashboard() {
         
         tr.innerHTML = `
           <td><strong>Bio ${log.biometrico}</strong></td>
-          <td>${log.usuario}</td>
-          <td>${log.fecha_salida}</td>
-          <td>${log.hora_salida_solicitada}</td>
-          <td>${log.hora_salida_real}</td>
-          <td>${log.fecha_entrada || '—'}</td>
-          <td>${log.hora_entrada || '—'}</td>
+          <td>${escapeHtml(log.usuario)}</td>
+          <td>${escapeHtml(log.fecha_salida)}</td>
+          <td>${escapeHtml(log.hora_salida_solicitada)}</td>
+          <td>${escapeHtml(log.hora_salida_real)}</td>
+          <td>${escapeHtml(log.fecha_entrada || '—')}</td>
+          <td>${escapeHtml(log.hora_entrada || '—')}</td>
           <td>
             <span class="state-pill ${log.estado === 'Entregado' ? 'available' : (log.estado === 'Pendiente' ? 'pending' : 'occupied')}">
-              ${log.estado}
+              ${escapeHtml(log.estado)}
             </span>
           </td>
           <td>
@@ -1817,13 +1341,13 @@ function renderAdminDashboard() {
       inkTbody.innerHTML = `<tr><td colspan="4" class="text-center">No hay registros de cambios</td></tr>`;
     } else {
       const inkFragment = document.createDocumentFragment();
-      [...state.inkLogs].reverse().slice(0, 50).forEach(log => {
+      state.inkLogs.slice(-50).reverse().forEach(log => {
         const tr = document.createElement("tr");
         tr.innerHTML = `
-          <td>${log.fecha}</td>
+          <td>${escapeHtml(log.fecha)}</td>
           <td><strong>Bio ${log.biometrico}</strong></td>
-          <td>${log.usuario}</td>
-          <td>${log.observaciones || 'Sin notas'}</td>
+          <td>${escapeHtml(log.usuario)}</td>
+          <td>${escapeHtml(log.observaciones || 'Sin notas')}</td>
         `;
         inkFragment.appendChild(tr);
       });
@@ -1839,14 +1363,14 @@ function renderAdminDashboard() {
       netTbody.innerHTML = `<tr><td colspan="5" class="text-center">No hay renovaciones de datos</td></tr>`;
     } else {
       const netFragment = document.createDocumentFragment();
-      [...state.internetLogs].reverse().slice(0, 50).forEach(log => {
+      state.internetLogs.slice(-50).reverse().forEach(log => {
         const tr = document.createElement("tr");
         tr.innerHTML = `
-          <td>${log.fecha}</td>
+          <td>${escapeHtml(log.fecha)}</td>
           <td><strong>Bio ${log.biometrico}</strong></td>
-          <td style="color:var(--accent); font-weight:600;">${log.plan}</td>
-          <td>${log.usuario}</td>
-          <td>${log.observaciones || '—'}</td>
+          <td style="color:var(--accent); font-weight:600;">${escapeHtml(log.plan)}</td>
+          <td>${escapeHtml(log.usuario)}</td>
+          <td>${escapeHtml(log.observaciones || '—')}</td>
         `;
         netFragment.appendChild(tr);
       });
@@ -1897,9 +1421,11 @@ let selectedBiometricNum = null;
 
 // Abrir modal de reserva
 function openRequestModal(bioNum) {
+  if (!connected || !navigator.onLine) return showToast("Espera a que se sincronice Firebase.");
   if (state.currentUser && state.currentUser.role === "user") {
     const nextBio = getNextSequentialBiometric();
-    if (nextBio && nextBio != bioNum) {
+    if (!nextBio) return showToast("Todos los equipos están ocupados.");
+    if (nextBio != bioNum) {
       showToast(`Acceso denegado: Debes solicitar el Biométrico ${nextBio}.`);
       return;
     }
@@ -1937,6 +1463,7 @@ function openRequestModal(bioNum) {
 
 // Confirmar y realizar la solicitud
 async function confirmReservation() {
+  if (!state.currentUser) return;
   const exitTime = document.getElementById("select-exit-time").value;
   let userToAssign = "";
 
@@ -1946,30 +1473,32 @@ async function confirmReservation() {
       showToast("Por favor selecciona o escribe el nombre del usuario.");
       return;
     }
-    // Convertir el nombre a mayúsculas para seguir la convención del sistema
-    userToAssign = chosenUser.toUpperCase();
+    userToAssign = cleanName(chosenUser);
 
-    // Si el usuario no existe en la lista de usuarios, lo agregamos y guardamos en Firebase
-    // para que sea un usuario válido que pueda iniciar sesión en su interfaz
-    if (!state.users.includes(userToAssign)) {
-      state.users.push(userToAssign);
-      if (typeof saveUsersToFirebase === "function") {
-        await saveUsersToFirebase();
-      }
-    }
   } else {
     userToAssign = state.currentUser.name;
   }
   
-  closeModal();
-
-  if (selectedBiometricNum) {
-    const res = await sendAction("request", {
-      biometrico: selectedBiometricNum,
-      usuario: userToAssign,
-      hora_salida: exitTime
-    });
+  const num = selectedBiometricNum;
+  if (!num) return;
+  if (state.currentUser.role === "user" && num != getNextSequentialBiometric())
+    return showToast("La disponibilidad cambió. Revisa la sugerencia.");
+  const button = document.getElementById("btn-confirm-reservation");
+  if (button.disabled) return;
+  button.disabled = true;
+  const label = button.textContent;
+  button.textContent = "Guardando…";
+  try {
+    const res = await sendAction("request", {biometrico:num,usuario:userToAssign,hora_salida:exitTime});
+    if (res.success) {
+      if (selectedBiometricNum === num) document.getElementById("modal-reserve").classList.remove("active");
+      showToast("Solicitud registrada para " + userToAssign);
+    }
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
   }
+
 }
 
 // Animación de confeti / chispas
@@ -2013,14 +1542,16 @@ async function triggerReturn(logId, biometrico) {
     const name = (state.currentUser && state.currentUser.name) ? state.currentUser.name : "Administrador";
     const userRetorno = role === "admin" ? "Administrador" : name;
     
-    // Disparar confeti visualmente para feedback inmediato
-    fireConfetti(document.getElementById(`bio-card-${biometrico}`));
-    
+
     const res = await sendAction("return", {
       id: logId || "",
       biometrico: biometrico,
       usuario_retorno: userRetorno
     });
+    if (res.success) {
+      fireConfetti(document.getElementById("bio-card-" + biometrico));
+      showToast("Devolución registrada.");
+    }
   }
 }
 
@@ -2030,17 +1561,14 @@ window.confirmDelivery = async function(logId, bioNum) {
   if (res && res.success) {
     showToast("✅ Entrega confirmada con éxito");
     // La UI se actualiza automáticamente vía onSnapshot de Firebase
-  } else {
-    showToast("Error al confirmar la entrega", true);
+
   }
 };
 
 // Cancelar solicitud de un biométrico (borra registro)
 window.cancelDelivery = async function(logId, bioNum) {
   if (confirm(`¿Estás seguro de cancelar la solicitud del Biométrico ${bioNum}?`)) {
-    // Disparar confeti en la tarjeta antes de cancelar
-    fireConfetti(document.getElementById(`bio-card-${bioNum}`));
-    
+
     const res = await sendAction("cancel", { id: logId, biometrico: bioNum });
     if (res && res.success) {
       showToast("Solicitud cancelada");
@@ -2093,14 +1621,9 @@ async function submitInternetLog(e) {
 
 // Filtrar historial
 function filterHistoryTable(e) {
-  const query = e.target.value.toLowerCase().trim();
-  const rows = document.querySelectorAll("#history-tbody tr");
-  
-  rows.forEach(row => {
-    if (row.cells.length < 2) return; // Saltarse fila de "No hay registros"
-    const text = row.innerText.toLowerCase();
-    row.style.display = text.includes(query) ? "" : "none";
-  });
+  window.historyLimit = 50;
+  renderAdminDashboard();
+
 }
 
 /* ==========================================================================
@@ -2164,7 +1687,7 @@ function generateResponsivaHtml(log, bio, forPrint) {
         <!-- Row 4: User Info -->
         <tr class="excel-row">
           <td class="excel-cell label-cell" style="width: 22%;">NOMBRE DEL USUARIO:</td>
-          <td colspan="2" class="excel-cell value-cell highlight-cell" style="width: 38%;">${log.usuario}</td>
+          <td colspan="2" class="excel-cell value-cell highlight-cell" style="width: 38%;">${escapeHtml(log.usuario)}</td>
           <td class="excel-cell value-cell centered-cell font-bold" style="width: 15%;">${bio.bam_telefono || '—'}</td>
           <td colspan="2" class="excel-cell value-cell centered-cell font-bold" style="width: 25%;">${bio.internet_plan || '—'}</td>
         </tr>
@@ -2352,7 +1875,7 @@ function generateResponsivaHtml(log, bio, forPrint) {
       <!-- Footer Signature Block -->
       <div class="responsiva-footer" style="margin-top: 25px; text-align: center; font-family: 'Times New Roman', serif; color: #000000;">
         <div class="responsiva-signature-box" style="width: 50%; margin: 0 auto; border-top: 1px solid #000; padding-top: 5px; font-weight: bold; font-size: 9pt;">
-          ${log.usuario}<br>
+          ${escapeHtml(log.usuario)}<br>
           <span style="font-size: 8pt; font-weight: normal; color: #333;">NOMBRE COMPLETO Y FIRMA DE CONFORMIDAD</span>
         </div>
       </div>
@@ -2417,19 +1940,29 @@ function parseExcelDate(val) {
 }
 
 async function batchWriteToFirestore(collectionName, items) {
-  const chunks = [];
-  const chunkSize = 400;
-  for (let i = 0; i < items.length; i += chunkSize) {
-    chunks.push(items.slice(i, i + chunkSize));
-  }
-  for (const chunk of chunks) {
-    const batch = db.batch();
-    chunk.forEach(item => {
-      const docRef = db.collection(collectionName).doc(item.id);
-      batch.set(docRef, sanitizeForFirestore(item));
+  let inserted = 0;
+  for (let i = 0; i < items.length; i += 100) {
+    const chunk = items.slice(i,i+100);
+    inserted += await transact(async tx => {
+      const refs = chunk.map(row => db.collection(collectionName).doc(row.id));
+      const docs = await Promise.all(refs.map(ref => tx.get(ref)));
+      const missing = docs.map((doc,j) => doc.exists ? -1 : j).filter(j => j >= 0);
+      if (collectionName === "logs" && missing.length) {
+        await tx.get(inventoryRef);
+        const busy = new Set((await loans.where("estado","in",["Activo","Pendiente"]).get({source:"server"})).docs.map(d => Number(d.data().biometrico)));
+        for (const j of missing) {
+          if (!openLoan(chunk[j])) continue;
+          const num = Number(chunk[j].biometrico);
+          if (busy.has(num)) throw Error("Préstamo abierto en equipo " + num + ". Revisa el archivo.");
+          busy.add(num);
+        }
+        tx.update(inventoryRef,{lastImport:serverTime()});
+      }
+      for (const j of missing) tx.set(refs[j],sanitizeForFirestore(chunk[j]));
+      return missing.length;
     });
-    await batch.commit();
   }
+  return inserted;
 }
 
 function processExcelFile(file) {
@@ -2450,7 +1983,7 @@ function processExcelFile(file) {
         cellNF: true 
       });
       state.originalWorkbook = workbook;
-      state.originalWorkbookBuffer = e.target.result;
+
       
       // Parsear Usuarios si existe la hoja
       let importedUsers = [];
@@ -2533,7 +2066,7 @@ function processExcelFile(file) {
       let importedInkLogs = [];
       let importedInternetLogs = [];
       
-      if (workbook.Sheets["ESTADISTICAS"]) {
+      if (workbook.Sheets["ESTADISTICAS"] && !workbook.Sheets.LOG_USO) {
         const estSheet = workbook.Sheets["ESTADISTICAS"];
         const range = XLSX.utils.decode_range(estSheet['!ref']);
         
@@ -2670,7 +2203,7 @@ function processExcelFile(file) {
             const exists = importedInkLogs.some(ink => ink.biometrico == r.biometrico && ink.fecha == dateStr);
             if (!exists) {
               importedInkLogs.push({
-                id: r.id || ("INK-" + new Date(dateStr.replace(/-/g, "/")).getTime() + "-" + Math.floor(Math.random()*1000)),
+                id: r.id || ("INK-" + new Date(dateStr.replace(/-/g, "/")).getTime() + "-" + dateStr.replace(/[^0-9]/g,"") + "-" + r.biometrico),
                 biometrico: parseInt(r.biometrico),
                 fecha: dateStr,
                 usuario: r.usuario || "Administrador",
@@ -2694,7 +2227,7 @@ function processExcelFile(file) {
             const exists = importedInternetLogs.some(net => net.biometrico == r.biometrico && net.fecha == dateStr);
             if (!exists) {
               importedInternetLogs.push({
-                id: r.id || ("NET-" + new Date(dateStr.replace(/-/g, "/")).getTime() + "-" + Math.floor(Math.random()*1000)),
+                id: r.id || ("NET-" + new Date(dateStr.replace(/-/g, "/")).getTime() + "-" + dateStr.replace(/[^0-9]/g,"") + "-" + r.biometrico),
                 biometrico: parseInt(r.biometrico),
                 fecha: dateStr,
                 usuario: r.usuario || "Administrador",
@@ -2706,43 +2239,27 @@ function processExcelFile(file) {
         });
       }
 
-      // Sincronizar localmente y enviar a Google Sheets si aplica
-      if (importedUsers.length > 0) state.users = importedUsers;
-      if (importedBiometrics.length > 0) {
-        state.biometrics = importedBiometrics;
-        recalculateBiometricStates();
+      requireServer();
+      if (workbook.Sheets.LOG_USO) {
+        importedLogs = XLSX.utils.sheet_to_json(workbook.Sheets.LOG_USO).filter(row => row.id && row.estado);
       }
-
-      // Enviar a la nube en caso de modo online
-      if (state.connectionMode === "online") {
-        showToast("Sincronizando Excel con Firebase...", 3000);
-        await db.collection("app_data").doc("biometrics").set({ items: sanitizeForFirestore(state.biometrics) });
-        await db.collection("app_data").doc("users").set({ items: sanitizeForFirestore(state.users) });
-        
-        // Sincronizar logs en Firebase en lotes
-        if (importedLogs.length > 0) {
-          await batchWriteToFirestore("logs", importedLogs);
+      await transact(async tx => {
+        const names = itemsOf(await tx.get(usersRef));
+        const equipment = itemsOf(await tx.get(inventoryRef));
+        for (const name of importedUsers) if (name.trim() && !findName(names,name)) names.push(cleanName(name));
+        for (const item of importedBiometrics) {
+          if (item.biometrico && !equipment.some(b => b.biometrico == item.biometrico)) equipment.push(sanitizeForFirestore(item));
         }
-        if (importedInkLogs.length > 0) {
-          await batchWriteToFirestore("inkLogs", importedInkLogs);
-        }
-        if (importedInternetLogs.length > 0) {
-          await batchWriteToFirestore("internetLogs", importedInternetLogs);
-        }
-        
-        showToast("¡Excel sincronizado con Firebase!", 3000);
-      } else {
-        if (importedLogs.length > 0) state.logs = importedLogs;
-        if (importedInkLogs.length > 0) state.inkLogs = importedInkLogs;
-        if (importedInternetLogs.length > 0) state.internetLogs = importedInternetLogs;
-        
-        saveLocalBackup();
-        renderBiometrics();
-        renderAdminDashboard();
-      }
-
+        if (importedUsers.length) tx.update(usersRef,{items:names});
+        if (importedBiometrics.length) tx.update(inventoryRef,{items:equipment});
+      });
+      const added = await batchWriteToFirestore("logs", importedLogs);
+      const inks = await batchWriteToFirestore("inkLogs", importedInkLogs);
+      const plans = await batchWriteToFirestore("internetLogs", importedInternetLogs);
+      if (workbook.Sheets["BIO 1"]) state.originalWorkbookBuffer = e.target.result;
       statusDiv.className = "import-status success";
-      statusDiv.innerHTML = `<strong>Éxito:</strong> Archivo procesado correctamente. Cargados ${state.users.length} usuarios, ${state.biometrics.length} equipos, ${importedLogs.length} préstamos, ${importedInkLogs.length} tintas y ${importedInternetLogs.length} planes.`;
+      statusDiv.textContent = "Registros nuevos: " + added + " préstamos, " + inks + " tintas y " + plans + " planes. Se conservaron los existentes.";
+
       
       setTimeout(() => {
         closeModal();
@@ -2751,7 +2268,7 @@ function processExcelFile(file) {
 
     } catch (err) {
       statusDiv.className = "import-status error";
-      statusDiv.innerHTML = `<strong>Error de importación:</strong> ${err.message}`;
+      statusDiv.textContent = "Importación incompleta. Revisa los lotes guardados. " + err.message;
     }
   };
   reader.readAsArrayBuffer(file);
@@ -2768,24 +2285,8 @@ function handleExcelFileSelect(e) {
 async function exportToExcel() {
   const dateStr = getTodayDateString().replace(/-/g, "");
 
-  // Si no tenemos la plantilla precargada en buffer, la pedimos del archivo subido originalmente
-  if (!state.originalWorkbookBuffer) {
-    try {
-      showLoadingToast("Buscando plantilla de Excel original...");
-      const response = await fetch('RESPONSIVA DE EQUIPO DE COMPUTO Firmas 1 JULIO 2022.xlsx');
-      if (response.ok) {
-        state.originalWorkbookBuffer = await response.arrayBuffer();
-        hideToast();
-      } else {
-        throw new Error("No se pudo autodescargar la plantilla original. Asegúrate de haber importado el Excel primero en el administrador.");
-      }
-    } catch (err) {
-      console.warn("Fallo al intentar descargar plantilla automáticamente:", err);
-      hideToast();
-      alert("Error: Para poder exportar con el formato del jefe, primero debes importar/arrastrar el archivo original 'RESPONSIVA DE EQUIPO DE COMPUTO Firmas 1 JULIO 2022.xlsx' en la zona de importación.");
-      return;
-    }
-  }
+  if (!connected || !navigator.onLine) return showToast("Espera a que se sincronice Firebase para descargar.");
+  if (!state.originalWorkbookBuffer || !window.XlsxPopulate) return exportToExcelFallback();
 
   try {
     showLoadingToast("Generando Excel con formatos originales...");
@@ -2867,25 +2368,28 @@ async function exportToExcel() {
   } catch (err) {
     console.error("Fallo durante la exportación con xlsx-populate:", err);
     hideToast();
-    alert("Error de Formato Excel: " + err.message + "\n\nPor favor asegúrate de haber importado el Excel de tu jefe en el gestor antes de descargar.");
+    return exportToExcelFallback();
   }
 }
 
 // Fallback de exportación usando SheetJS (formato plano, para emergencias)
 function exportToExcelFallback() {
+  if (!window.XLSX) return showToast("No se cargó la biblioteca de Excel. Revisa la conexión.");
   const dateStr = getTodayDateString().replace(/-/g, "");
   const wb = XLSX.utils.book_new();
   
   const wsEquipos = XLSX.utils.json_to_sheet(state.biometrics);
   XLSX.utils.book_append_sheet(wb, wsEquipos, "EQUIPOS");
   
-  const wsLogUso = XLSX.utils.json_to_sheet(state.logs);
+  const excelRows = rows => rows.map(({createdAt,...row}) => createdAt?.toDate ?
+    {...row,createdAt:createdAt.toDate().toISOString()} : row);
+  const wsLogUso = XLSX.utils.json_to_sheet(excelRows(state.logs));
   XLSX.utils.book_append_sheet(wb, wsLogUso, "LOG_USO");
   
-  const wsInk = XLSX.utils.json_to_sheet(state.inkLogs);
+  const wsInk = XLSX.utils.json_to_sheet(excelRows(state.inkLogs));
   XLSX.utils.book_append_sheet(wb, wsInk, "LOG_TINTAS");
   
-  const wsNet = XLSX.utils.json_to_sheet(state.internetLogs);
+  const wsNet = XLSX.utils.json_to_sheet(excelRows(state.internetLogs));
   XLSX.utils.book_append_sheet(wb, wsNet, "LOG_INTERNET");
   
   const formattedUsers = state.users.map(name => ({ nombre: name, rol: "Pasante" }));
@@ -2949,7 +2453,8 @@ function showToast(message, durationOrType = 2500) {
     if (window.SoundManager && (type === "success" || message.toLowerCase().includes("éxito"))) SoundManager.success();
   }
   
-  toast.innerHTML = `<span class="toast-icon">${icon}</span> ${message}`;
+  toast.innerHTML = `<span class="toast-icon">${icon}</span>`;
+  toast.append(" " + message);
   toast.classList.remove("hidden");
   
   void toast.offsetWidth;
@@ -3007,38 +2512,6 @@ function parseDateString(dateStr) {
   return { year: 2026, month: 6, day: 23 };
 }
 
-// Habilitar o deshabilitar todos los botones principales de la aplicación durante procesos de carga/sincronización
-function setButtonsState(enabled) {
-  const selectors = [
-    "#btn-login-user",
-    "#btn-login-admin",
-    "#btn-request-sequential",
-    "#btn-confirm-reservation",
-    "#btn-export-excel",
-    ".card-actions button",
-    ".logout-btn",
-    "input",
-    "select",
-    "button"
-  ];
-  selectors.forEach(sel => {
-    document.querySelectorAll(sel).forEach(el => {
-      if (enabled) {
-        el.removeAttribute("disabled");
-        if (el.tagName === "BUTTON") el.style.opacity = "1";
-      } else {
-        el.setAttribute("disabled", "true");
-        if (el.tagName === "BUTTON") el.style.opacity = "0.5";
-      }
-    });
-  });
-}
-
-
-/* ==========================================================================
-   LOCAL NOTIFICATIONS (POLLING)
-   ========================================================================== */
-
 function requestNotificationPermission() {
   if (!("Notification" in window)) {
     console.warn("Este navegador no soporta notificaciones de escritorio");
@@ -3051,54 +2524,6 @@ function requestNotificationPermission() {
       }
     });
   }
-}
-
-function startNotificationPolling() {
-  // Disabled: Firebase onSnapshot now handles real-time updates natively.
-}
-
-function stopNotificationPolling() {
-  if (notificationPollingTimer) {
-    clearInterval(notificationPollingTimer);
-    notificationPollingTimer = null;
-  }
-}
-
-async function pollForUpdates() {
-  // Disabled
-}
-
-function checkNotificationChanges(oldLogs, newLogs) {
-  // SOLO a los dispositivos con sesión admin les llega la notificación
-  if (!state.currentUser || state.currentUser.role !== "admin") return;
-  if (Notification.permission !== "granted") return;
-  
-  // If oldLogs is empty, this is the very first successful load of data. 
-  // We should NOT bombard the user with notifications for existing historical data.
-  if (!oldLogs || oldLogs.length === 0) return;
-  
-  newLogs.forEach(newLog => {
-    const oldLog = oldLogs.find(l => l.id === newLog.id);
-    if (!oldLog) {
-      // New log! Check if assigned by admin or requested by user
-      if (newLog.creado_por === "admin") {
-        fireNotification("Asignación de Biométrico", `El Administrador asignó el Biométrico ${newLog.biometrico} a ${newLog.usuario}`);
-      } else {
-        fireNotification("Nueva Solicitud", `${newLog.usuario} solicitó el Biométrico ${newLog.biometrico}`);
-      }
-    } else if (oldLog.estado !== newLog.estado && newLog.estado === "Entregado") {
-      // Returned!
-      fireNotification("Devolución", `El Biométrico ${newLog.biometrico} ha sido devuelto por ${newLog.usuario_retorno || newLog.usuario}`);
-    }
-  });
-
-  // Detect cancellations (log existed in oldLogs as Pendiente, but is missing in newLogs)
-  oldLogs.forEach(oldLog => {
-    const stillExists = newLogs.find(l => l.id === oldLog.id);
-    if (!stillExists && oldLog.estado === "Pendiente") {
-      fireNotification("Solicitud Cancelada", `El pasante ${oldLog.usuario} canceló su solicitud del Biométrico ${oldLog.biometrico}`);
-    }
-  });
 }
 
 function fireNotification(title, body) {
@@ -3441,42 +2866,18 @@ function renderAnalytics() {
 }
   function showView(viewId) {
     if (document.startViewTransition) {
-      document.startViewTransition(() => {
-        _showViewInternal(viewId);
+      const transition = document.startViewTransition(() => _showViewInternal(viewId));
+      transition.ready.catch(err => {
+        if (err.name !== "AbortError") console.error(err);
       });
     } else {
       _showViewInternal(viewId);
     }
   }
   
-  async function handleWebAuthn() {
-    if (!window.PublicKeyCredential) {
-      showToast("Tu dispositivo no soporta biometría nativa.", "error");
-      return;
-    }
-    try {
-      showToast("Autenticando biometría...", "info");
-      const publicKey = {
-        challenge: new Uint8Array([1,2,3,4,5,6]),
-        rp: { name: "Biométricos 134" },
-        user: { id: new Uint8Array(16), name: "admin@biometricos", displayName: "Admin" },
-        pubKeyCredParams: [{type: "public-key", alg: -7}],
-        authenticatorSelection: { authenticatorAttachment: "platform" },
-        timeout: 60000,
-        attestation: "none"
-      };
-      await navigator.credentials.create({ publicKey });
-      showToast("Autenticado con biometría", "success");
-      state.currentUser = { name: "Admin (Biometría)", role: "admin" };
-      document.getElementById('admin-name').textContent = state.currentUser.name;
-      document.getElementById('profile-name').textContent = state.currentUser.name;
-      document.getElementById('profile-role').textContent = "Administrador";
-      renderBiometrics();
-      showView('admin-view');
-    } catch (err) {
-      console.error(err);
-      showToast("Cancelado o fallo en la biometría", "error");
-    }
+  function handleWebAuthn() {
+    document.getElementById("admin-pin").focus();
+    showToast("Usa el PIN. Este dispositivo no tiene una credencial verificada.");
   }
 
   // --- Pagination Function ---
@@ -3574,13 +2975,6 @@ function renderAnalytics() {
     if (originalShowToast) originalShowToast(msg, type);
   };
 
-
-
-
-
-
-
-
 // --- WhatsApp Support Modal Logic (Event-Driven, sin polling setInterval) ---
 document.addEventListener('DOMContentLoaded', () => {
   const btnWhatsapp = document.getElementById('btn-whatsapp-support');
@@ -3592,11 +2986,8 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 });
 
-
 // confirmDelivery y cancelDelivery ya están definidas más arriba con su implementación completa.
 // Se eliminaron los duplicados que sobreescribían las funciones correctas.
-
-
 
 // ==========================================
 // MODULO: GESTION DE USUARIOS
@@ -3633,7 +3024,7 @@ window.renderUserList = function() {
     div.style.borderBottom = "1px solid rgba(255,255,255,0.05)";
     
     div.innerHTML = `
-      <span style="color: var(--text-primary); font-size: 0.95rem;">${user}</span>
+      <span style="color: var(--text-primary); font-size: 0.95rem;">${escapeHtml(user)}</span>
       <div style="display:flex; gap: 8px;">
         <button class="btn btn-secondary" style="padding: 4px 8px; font-size: 0.8rem;" onclick="editUserItem(${index})" title="Editar">✏️</button>
         <button class="btn btn-orange" style="padding: 4px 8px; font-size: 0.8rem;" onclick="deleteUserItem(${index})" title="Eliminar">❌</button>
@@ -3657,10 +3048,10 @@ window.addUserFromInput = function() {
     return;
   }
 
-  state.users.push(name);
-  input.value = "";
-  renderUserList();
-  saveUsersToFirebase();
+  saveUserChange(null,cleanName(name)).then(ok => {
+    if (ok && input.value.trim().toUpperCase() === name) input.value = "";
+  });
+
 };
 
 window.editUserItem = function(index) {
@@ -3671,11 +3062,10 @@ window.editUserItem = function(index) {
     const trimmed = newName.trim().toUpperCase();
     if (trimmed && trimmed !== oldName) {
       if (state.users.includes(trimmed)) {
-        showToast("Ese nombre ya est registrado.", 3000);
+        showToast("Ese nombre ya está registrado.", 3000);
       } else {
-        state.users[index] = trimmed;
-        renderUserList();
-        saveUsersToFirebase();
+        saveUserChange(oldName,cleanName(trimmed));
+
       }
     }
   }
@@ -3683,31 +3073,29 @@ window.editUserItem = function(index) {
 
 window.deleteUserItem = function(index) {
   const userName = state.users[index];
-  if (confirm(`�Est�s seguro de que deseas eliminar a "${userName}"? No podr� solicitar m�s biom�tricos.`)) {
-    state.users.splice(index, 1);
-    renderUserList();
-    saveUsersToFirebase();
+  if (confirm(`¿Estás seguro de que deseas eliminar a "${userName}"? No podrá solicitar más biométricos.`)) {
+    saveUserChange(userName,null);
+
   }
 };
 
-window.saveUsersToFirebase = async function() {
-  // Siempre guardar localmente primero como respaldo
-  saveLocalBackup();
-
-
-  if (state.connectionMode === "online" && typeof db !== "undefined") {
-    try {
-      const usersToSave = (state.users || []).filter(u => typeof u === 'string' && u.trim());
-      await db.collection("app_data").doc("users").set({ items: usersToSave });
-      showToast("✅ Cambios guardados en la nube.", 2000);
-    } catch (error) {
-      console.error("Error al guardar usuarios en Firestore:", error);
-      showToast("⚠️ Sin acceso a la nube. Guardado localmente.", 3000);
-    }
-  } else {
-    showToast("💾 Guardado local (modo sin conexión).", 2000);
-  }
-};
+async function saveUserChange(previous, next) {
+  const result = await perform("users:" + (previous || next),() => transact(async tx => {
+    const users = itemsOf(await tx.get(usersRef));
+    const index = users.indexOf(previous);
+    if (previous && index < 0) throw Error("La lista cambió. Revisa el usuario.");
+    if (next && findName(users,next)) throw Error("El usuario ya existe.");
+    if (previous && (await loans.where("estado","in",["Activo","Pendiente"]).get({source:"server"})).docs
+        .some(d => cleanName(d.data().usuario) === cleanName(previous)))
+      throw Error("Antes de cambiar el nombre, cierra el préstamo de este usuario.");
+    if (!previous) users.push(next);
+    else if (next) users[index] = next;
+    else users.splice(index,1);
+    tx.update(usersRef,{items:users});
+  }));
+  if (result.success) showToast("Lista de usuarios actualizada.");
+  return result.success;
+}
 
 // ==========================================
 // MODULO: EDICION DE HARDWARE DE BIOMETRICO
@@ -3717,7 +3105,7 @@ window.openEditBiometricModal = function(bioNum) {
   const bio = state.biometrics.find(b => b.biometrico == bioNum);
   if (!bio) return;
 
-  document.getElementById("edit-bio-title").innerText = `?? Editar Biom�trico ${bioNum}`;
+  document.getElementById("edit-bio-title").innerText = `Editar Biométrico ${bioNum}`;
   document.getElementById("edit-bio-num").value = bioNum;
 
   document.getElementById("edit-bio-laptop-marca").value = bio.laptop_marca || "";
@@ -3736,8 +3124,7 @@ window.openEditBiometricModal = function(bioNum) {
 
 window.saveBiometricHardware = async function() {
   const bioNum = document.getElementById("edit-bio-num").value;
-  const bio = state.biometrics.find(b => b.biometrico == bioNum);
-  if (!bio) return;
+  const bio = {};
 
   bio.laptop_marca = document.getElementById("edit-bio-laptop-marca").value.trim();
   bio.laptop_modelo = document.getElementById("edit-bio-laptop-modelo").value.trim();
@@ -3750,24 +3137,14 @@ window.saveBiometricHardware = async function() {
   bio.router_modelo = document.getElementById("edit-bio-router-modelo").value.trim();
   bio.router_imei = document.getElementById("edit-bio-router-imei").value.trim();
 
-  document.getElementById("modal-edit-biometric").classList.remove("active");
-  
-  if (state.connectionMode === "online" && typeof db !== "undefined") {
-    try {
-      showToast("Actualizando hardware...", 2000);
-      await db.collection("app_data").doc("biometrics").set({ items: sanitizeForFirestore(state.biometrics) });
-      showToast("Hardware actualizado.", 2000);
-      // Forzar re-render si no se actualiza por onSnapshot
-      if (document.getElementById("admin-view").style.display !== "none") {
-        recalculateBiometricStates();
-      }
-    } catch (error) {
-      console.error("Error actualizando hardware:", error);
-    }
-  } else {
-    saveLocalBackup();
-    recalculateBiometricStates();
+  const result = await perform("hardware:" + bioNum, () => transact(async tx => {
+    patchEquipment(tx,await tx.get(inventoryRef),bioNum,bio);
+  }));
+  if (result.success) {
+    document.getElementById("modal-edit-biometric").classList.remove("active");
+    showToast("Hardware actualizado.");
   }
+
 };
 
 /* ==========================================================================
